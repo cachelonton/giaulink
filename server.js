@@ -25,6 +25,8 @@ const MAX_PARTS = 20;
 let paidCache = { at: 0, cfg: null };
 let releaseCache = { at: 0, release: null };
 let splitCache = { at: 0, cfg: null };
+let countsCache = { at: 0, cfg: null };
+let countsQueue = Promise.resolve(); // xep hang ghi luot tai, tranh ghi de nhau
 const attempts = new Map(); // ip -> {count, resetAt} chong do ma
 
 function transport(u) { return u.protocol === 'http:' ? http : https; }
@@ -231,6 +233,103 @@ function updateSplitCfg(mutator, cb) {
   });
 }
 
+
+// Luot tai xuong tung file: download-counts.json {files:{tenFile:soLuot}}
+// trong kho, ghi bang GITHUB_TOKEN phia may chu. Chi tinh khi tai xong
+// tron ven file goc; ma sai / tai tung phan truc tiep khong tinh.
+function normalizeCounts(data) {
+  const out = {};
+  if (!data) return out;
+  const src = data.files || data;
+  if (typeof src !== 'object' || Array.isArray(src)) return out;
+  Object.keys(src).forEach((k) => {
+    const n = Math.floor(Number(src[k]));
+    if (k && Number.isFinite(n) && n > 0) out[k] = n;
+  });
+  return out;
+}
+
+function loadCounts(cb, force) {
+  if (!force && countsCache.cfg && Date.now() - countsCache.at < 60000) return cb(null, countsCache.cfg);
+  fetchFollow(fileUrl('download-counts.json'), ghHeaders(true), 5, (err, res) => {
+    if (err) return cb(err);
+    if (res.statusCode === 404) { res.resume(); countsCache = { at: Date.now(), cfg: {} }; return cb(null, {}); }
+    if (res.statusCode !== 200) { res.resume(); return cb(new Error('counts ' + res.statusCode)); }
+    let body = '';
+    res.setEncoding('utf8');
+    res.on('data', (c) => { body += c; if (body.length > 5 * 1024 * 1024) res.destroy(); });
+    res.on('end', () => {
+      let cfg = {};
+      try { cfg = normalizeCounts(JSON.parse(body)); } catch (e) { /* giu rong */ }
+      countsCache = { at: Date.now(), cfg };
+      cb(null, cfg);
+    });
+    res.on('error', cb);
+  });
+}
+
+// Doc-sua-ghi download-counts.json. Xung dot sha (409/422, co luot ghi
+// khac chen vao) thi doc lai ban moi nhat roi ap dung lai, toi da 5 lan,
+// de nhieu luot tai cung luc khong ghi de mat so cua nhau.
+function updateCounts(mutator, cb, attempt) {
+  attempt = attempt || 0;
+  ghApi('GET', '/repos/' + REPO + '/contents/download-counts.json?ref=' + encodeURIComponent(BRANCH), null, (err, status, json) => {
+    if (err) return cb(err);
+    let cfg = {}, sha = null;
+    if (status === 200 && json && json.content) {
+      sha = json.sha;
+      try { cfg = normalizeCounts(JSON.parse(Buffer.from(String(json.content).replace(/\n/g, ''), 'base64').toString('utf8'))); } catch (e) { cfg = {}; }
+    } else if (status !== 404) {
+      return cb(new Error('doc download-counts.json loi ' + status));
+    }
+    if (mutator(cfg) === false) { // khong co gi thay doi, khoi ghi
+      countsCache = { at: Date.now(), cfg };
+      return cb(null);
+    }
+    const body = {
+      message: 'Cap nhat luot tai xuong',
+      content: Buffer.from(JSON.stringify({ files: cfg }, null, 2), 'utf8').toString('base64'),
+      branch: BRANCH
+    };
+    if (sha) body.sha = sha;
+    ghApi('PUT', '/repos/' + REPO + '/contents/download-counts.json', body, (err2, status2) => {
+      if (!err2 && (status2 === 409 || status2 === 422) && attempt < 5) {
+        return setTimeout(() => updateCounts(mutator, cb, attempt + 1), 200 * (attempt + 1));
+      }
+      if (err2) return cb(err2);
+      if (status2 < 200 || status2 >= 300) return cb(new Error('luu download-counts.json loi ' + status2));
+      countsCache = { at: Date.now(), cfg };
+      cb(null);
+    });
+  });
+}
+
+// Cong mot luot tai: xep hang tuan tu trong tien trinh nay, loi ghi chi
+// ghi log chu khong bao gio lam hong luot tai da xong.
+function countDownload(name) {
+  if (!TOKEN || !name) return;
+  countsQueue = countsQueue.then(() => new Promise((resolve) => {
+    updateCounts((cfg) => { cfg[name] = (cfg[name] || 0) + 1; }, (err) => {
+      if (err) console.error('Khong ghi duoc luot tai cua ' + name + ': ' + err.message);
+      resolve();
+    });
+  })).catch(() => {});
+}
+
+// Go so dem khi xoa file (best effort, loi thi chi ghi log).
+function removeDownloadCount(name, cb) {
+  if (!TOKEN) return cb();
+  countsQueue = countsQueue.then(() => new Promise((resolve) => {
+    updateCounts((cfg) => {
+      if (!Object.prototype.hasOwnProperty.call(cfg, name)) return false;
+      delete cfg[name];
+    }, (err) => {
+      if (err) console.error('Khong go duoc luot tai cua ' + name + ': ' + err.message);
+      resolve();
+    });
+  })).catch(() => {}).then(() => cb());
+}
+
 function partName(original, index) {
   return original + '.part' + String(index).padStart(3, '0');
 }
@@ -259,7 +358,7 @@ function corsHeaders() {
 function validName(name) {
   return typeof name === 'string' && name.length > 0 && name.length <= 255 &&
     !name.includes('/') && !name.includes('\\') && !name.includes('..') &&
-    !name.includes('\0') && name !== 'paid-files.json';
+    !name.includes('\0') && name !== 'paid-files.json' && name !== 'download-counts.json';
 }
 
 function rateLimited(ip) {
@@ -307,7 +406,7 @@ function listAssets(release, cb) {
   })();
 }
 
-function pipeToClient(res, name, up) {
+function pipeToClient(res, name, up, countName) {
   const headers = {
     'Content-Type': up.headers['content-type'] || 'application/octet-stream',
     'Content-Disposition': "attachment; filename*=UTF-8''" + encodeURIComponent(name),
@@ -316,15 +415,16 @@ function pipeToClient(res, name, up) {
   };
   if (up.headers['content-length']) headers['Content-Length'] = up.headers['content-length'];
   res.writeHead(200, headers);
+  if (countName) res.once('finish', () => countDownload(countName));
   up.pipe(res);
   up.on('error', () => res.destroy());
 }
 
 // Tai file: uu tien ban trong thu muc files/ cua kho, khong co thi lay
 // asset cua release "files" (file lon tai len qua /upload nam o day).
-function streamFile(res, name) {
+function streamFile(res, name, countName) {
   fetchFollow(fileUrl('files/' + name), ghHeaders(true), 5, (err, up) => {
-    if (!err && up.statusCode === 200) return pipeToClient(res, name, up);
+    if (!err && up.statusCode === 200) return pipeToClient(res, name, up, countName);
     if (up) up.resume();
     if (err || up.statusCode !== 404) {
       if (!err) return sendText(res, 502, 'Khong lay duoc file (ma ' + up.statusCode + '), thu lai sau nha.');
@@ -341,14 +441,14 @@ function streamFile(res, name) {
         fetchFollow(asset.url, h, 5, (err4, up2) => {
           if (err4) return sendText(res, 502, 'Khong lay duoc file, thu lai sau nha.');
           if (up2.statusCode !== 200) { up2.resume(); return sendText(res, 502, 'Khong lay duoc file (ma ' + up2.statusCode + '), thu lai sau nha.'); }
-          pipeToClient(res, name, up2);
+          pipeToClient(res, name, up2, countName);
         });
       });
     });
   });
 }
 
-function streamParts(res, name, entry) {
+function streamParts(res, name, entry, countName) {
   const headers = {
     'Content-Type': 'application/octet-stream',
     'Content-Disposition': "attachment; filename*=UTF-8''" + encodeURIComponent(name),
@@ -357,6 +457,7 @@ function streamParts(res, name, entry) {
   };
   if (entry.size) headers['Content-Length'] = entry.size;
   let i = 0, started = false;
+  if (countName) res.once('finish', () => countDownload(countName));
   (function next() {
     if (i >= entry.parts.length) return res.end();
     const part = entry.parts[i++];
@@ -402,8 +503,8 @@ function fetchPart(name, cb) {
 // Loi tung nguon chi thanh canh bao, cac nguon con lai van hien binh thuong.
 function handleList(req, res) {
   const warnings = [];
-  let repoFiles = [], releaseFiles = [], paidCfg = {}, splitCfg = {};
-  let repoOk = false, releaseOk = false, pending = 4;
+  let repoFiles = [], releaseFiles = [], paidCfg = {}, splitCfg = {}, countsCfg = {};
+  let repoOk = false, releaseOk = false, pending = 5;
   const done = () => {
     if (--pending > 0) return;
     const seen = {}, merged = [];
@@ -426,6 +527,7 @@ function handleList(req, res) {
       .map((a) => {
         const paid = paidCfg[a.name];
         return Object.assign({}, a, {
+          downloads: countsCfg[a.name] || 0,
           paid: paid && paid.hash ? { price: paid.price || 0, hash: paid.hash } : null
         });
       });
@@ -478,6 +580,11 @@ function handleList(req, res) {
     else splitCfg = cfg || {};
     done();
   }, true);
+  loadCounts((err, cfg) => {
+    if (err) warnings.push('Không đọc được lượt tải xuống, số lượt tải có thể hiện chưa đúng.');
+    else countsCfg = cfg || {};
+    done();
+  }, true);
 }
 
 function handleDownload(req, res, name, code) {
@@ -499,8 +606,8 @@ function handleDownload(req, res, name, code) {
         return sendText(res, 403, 'Ma mo khoa chua dung.');
       }
     }
-    if (entry) return streamParts(res, name, entry);
-    streamFile(res, name);
+    if (entry) return streamParts(res, name, entry, name);
+    streamFile(res, name, name);
     });
   });
 }
@@ -839,10 +946,12 @@ function handleAdminDelete(req, res) {
           const afterSplit = () => {
             loadPaidCfg((paidErr, paidCfg) => {
               if (paidErr) return sendJson(res, 502, { error: 'Đã xóa file nhưng chưa đọc được giá/mã để gỡ, thử lại sau nha.' }, true);
-              if (!paidCfg[name]) return sendJson(res, 200, { ok: true, name, existed }, true);
+              if (!paidCfg[name]) {
+                return removeDownloadCount(name, () => sendJson(res, 200, { ok: true, name, existed }, true));
+              }
               updatePaidCfg(name, null, (err) => {
                 if (err) return sendJson(res, 502, { error: 'Đã xóa file nhưng chưa gỡ được giá/mã trả phí, thử lại sau nha.' }, true);
-                sendJson(res, 200, { ok: true, name, existed: true }, true);
+                removeDownloadCount(name, () => sendJson(res, 200, { ok: true, name, existed: true }, true));
               });
             }, true);
           };
