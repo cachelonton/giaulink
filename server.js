@@ -101,8 +101,8 @@ function normalizeCfg(data) {
   return out;
 }
 
-function loadPaidCfg(cb) {
-  if (paidCache.cfg && Date.now() - paidCache.at < 60000) return cb(null, paidCache.cfg);
+function loadPaidCfg(cb, force) {
+  if (!force && paidCache.cfg && Date.now() - paidCache.at < 60000) return cb(null, paidCache.cfg);
   fetchFollow(fileUrl('paid-files.json'), ghHeaders(true), 5, (err, res) => {
     if (err) return cb(err);
     if (res.statusCode === 404) { res.resume(); paidCache = { at: Date.now(), cfg: {} }; return cb(null, {}); }
@@ -159,8 +159,8 @@ function normalizeSplit(data) {
   return out;
 }
 
-function loadSplitCfg(cb) {
-  if (splitCache.cfg && Date.now() - splitCache.at < 60000) return cb(null, splitCache.cfg);
+function loadSplitCfg(cb, force) {
+  if (!force && splitCache.cfg && Date.now() - splitCache.at < 60000) return cb(null, splitCache.cfg);
   fetchFollow(fileUrl('split-files.json'), ghHeaders(true), 5, (err, res) => {
     if (err) return cb(err);
     if (res.statusCode === 404) { res.resume(); splitCache = { at: Date.now(), cfg: {} }; return cb(null, {}); }
@@ -224,7 +224,7 @@ function sendJson(res, code, obj, cors) {
 function corsHeaders() {
   return {
     'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'POST, OPTIONS',
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
     'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-File-Price, X-File-Hash, X-Part-Index, X-Part-Total, X-Original-Name, X-Original-Size',
     'Access-Control-Max-Age': '86400'
   };
@@ -368,6 +368,90 @@ function fetchPart(name, cb) {
       });
     });
   });
+}
+
+
+// Liet ke file phia may chu bang GITHUB_TOKEN (trinh duyet khong phai goi
+// GitHub khong khoa, tranh gioi han 60 luot/gio theo IP lam mat danh sach).
+// Loi tung nguon chi thanh canh bao, cac nguon con lai van hien binh thuong.
+function handleList(req, res) {
+  const warnings = [];
+  let repoFiles = [], releaseFiles = [], paidCfg = {}, splitCfg = {};
+  let repoOk = false, releaseOk = false, pending = 4;
+  const done = () => {
+    if (--pending > 0) return;
+    const seen = {}, merged = [];
+    repoFiles.concat(releaseFiles).forEach((a) => {
+      if (seen[a.name]) return;
+      seen[a.name] = 1;
+      merged.push(a);
+    });
+    const partNames = {}, splitEntries = [];
+    Object.keys(splitCfg).forEach((orig) => {
+      const e = splitCfg[orig] || {};
+      if (!Array.isArray(e.parts) || !e.parts.length) return;
+      e.parts.forEach((pn) => { partNames[pn] = 1; });
+      if (!e.parts.some((pn) => merged.some((a) => a.name === pn))) return;
+      splitEntries.push({ name: orig, size: e.size || 0, source: 'split', parts: e.parts.slice(), created_at: 0 });
+    });
+    const files = merged.filter((a) => !partNames[a.name] && !splitCfg[a.name])
+      .concat(splitEntries)
+      .sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0))
+      .map((a) => {
+        const paid = paidCfg[a.name];
+        return Object.assign({}, a, {
+          paid: paid && paid.hash ? { price: paid.price || 0, hash: paid.hash } : null
+        });
+      });
+    if (!repoOk && !releaseOk && !files.length) {
+      return sendJson(res, 502, {
+        error: 'Chưa tải được danh sách file từ GitHub. ' + (warnings[0] || 'Thử lại sau nha.'),
+        warnings
+      }, true);
+    }
+    sendJson(res, 200, { files, allAssets: merged, warnings }, true);
+  };
+  ghApi('GET', '/repos/' + REPO + '/contents/files?ref=' + encodeURIComponent(BRANCH), null, (err, status, json) => {
+    if (!err && status === 404) { repoOk = true; }
+    else if (!err && status === 200 && Array.isArray(json)) {
+      repoOk = true;
+      repoFiles = json.filter((it) => it.type === 'file').map((it) => ({
+        name: it.name, size: it.size || 0, id: it.sha, sha: it.sha, source: 'repo', created_at: 0
+      }));
+    } else {
+      warnings.push('Không đọc được thư mục files/ trên GitHub' +
+        (err ? ' (lỗi mạng phía máy chủ)' : ' (lỗi ' + status + ')') + ', danh sách có thể thiếu file cũ.');
+    }
+    done();
+  });
+  getRelease(false, (err, release) => {
+    if (err) {
+      warnings.push('Không đọc được kho file lớn trên GitHub, danh sách có thể thiếu file tải lên qua Giaulink.');
+      return done();
+    }
+    if (!release) { releaseOk = true; return done(); }
+    listAssets(release, (err2, assets) => {
+      if (err2) {
+        warnings.push('Không đọc được danh sách file lớn trên GitHub, danh sách có thể thiếu file tải lên qua Giaulink.');
+      } else {
+        releaseOk = true;
+        releaseFiles = assets.map((a) => ({
+          name: a.name, size: a.size || 0, id: a.id, source: 'release', created_at: a.created_at || 0
+        }));
+      }
+      done();
+    });
+  });
+  loadPaidCfg((err, cfg) => {
+    if (err) warnings.push('Không đọc được giá/mã file trả phí, file trả phí có thể hiện chưa đúng.');
+    else paidCfg = cfg || {};
+    done();
+  }, true);
+  loadSplitCfg((err, cfg) => {
+    if (err) warnings.push('Không đọc được danh sách file tách phần, file lớn có thể hiện từng phần riêng.');
+    else splitCfg = cfg || {};
+    done();
+  }, true);
 }
 
 function handleDownload(req, res, name, code) {
@@ -597,6 +681,13 @@ const server = http.createServer((req, res) => {
     return res.end('<!doctype html><html lang="vi"><meta charset="utf-8"><title>Giau link tai file</title>' +
       '<body style="font-family:sans-serif;text-align:center;padding:40px"><h2>✅ Dich vu giau link dang chay</h2>' +
       '<p>Day la may chu trung gian tai file cho web cua Tien.</p></body></html>');
+  }
+  if (u.pathname === '/list' && req.method === 'OPTIONS') {
+    res.writeHead(204, corsHeaders());
+    return res.end();
+  }
+  if (u.pathname === '/list' && req.method === 'GET') {
+    return handleList(req, res);
   }
   if (u.pathname === '/upload' && req.method === 'OPTIONS') {
     res.writeHead(204, corsHeaders());
