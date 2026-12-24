@@ -94,11 +94,37 @@ function normalizeCfg(data) {
   if (!data) return out;
   const src = data.files || data;
   if (Array.isArray(src)) {
-    src.forEach((it) => { if (it && it.name) out[it.name] = { price: it.price, hash: it.hash || it.codeHash }; });
+    src.forEach((it) => { if (it && it.name) out[it.name] = { price: it.price, hash: it.hash || it.codeHash, codeEnc: it.codeEnc || null }; });
   } else if (typeof src === 'object') {
-    Object.keys(src).forEach((k) => { const v = src[k] || {}; out[k] = { price: v.price, hash: v.hash || v.codeHash }; });
+    Object.keys(src).forEach((k) => { const v = src[k] || {}; out[k] = { price: v.price, hash: v.hash || v.codeHash, codeEnc: v.codeEnc || null }; });
   }
   return out;
+}
+
+// Ma mo khoa goc duoc ma hoa AES-256-GCM bang khoa dan tu GITHUB_TOKEN
+// (chi may chu Giaulink co) roi moi luu vao paid-files.json: kho cong khai
+// chi thay chuoi ma hoa, khong doc duoc ma. Doi GITHUB_TOKEN thi ma cu
+// khong giai duoc nua (admin sua ma lai la hien lai).
+function codeKey() {
+  return crypto.createHash('sha256').update('giaulink-code:' + TOKEN, 'utf8').digest();
+}
+function encryptCode(code) {
+  if (!TOKEN || !code) return null;
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', codeKey(), iv);
+  const enc = Buffer.concat([cipher.update(String(code), 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return 'v1.' + iv.toString('base64url') + '.' + tag.toString('base64url') + '.' + enc.toString('base64url');
+}
+function decryptCode(codeEnc) {
+  if (!TOKEN || !codeEnc) return null;
+  try {
+    const parts = String(codeEnc).split('.');
+    if (parts.length !== 4 || parts[0] !== 'v1') return null;
+    const decipher = crypto.createDecipheriv('aes-256-gcm', codeKey(), Buffer.from(parts[1], 'base64url'));
+    decipher.setAuthTag(Buffer.from(parts[2], 'base64url'));
+    return Buffer.concat([decipher.update(Buffer.from(parts[3], 'base64url')), decipher.final()]).toString('utf8');
+  } catch (e) { return null; }
 }
 
 function loadPaidCfg(cb, force) {
@@ -132,7 +158,7 @@ function updatePaidCfg(name, paid, cb) {
     } else if (status !== 404) {
       return cb(new Error('doc paid-files.json loi ' + status));
     }
-    if (paid) cfg[name] = { price: paid.price, hash: paid.hash }; else delete cfg[name];
+    if (paid) cfg[name] = { price: paid.price, hash: paid.hash, codeEnc: paid.code ? encryptCode(paid.code) : (paid.codeEnc || null) }; else delete cfg[name];
     const body = {
       message: 'Cap nhat gia/ma file tra phi',
       content: Buffer.from(JSON.stringify({ files: cfg }, null, 2), 'utf8').toString('base64'),
@@ -225,7 +251,7 @@ function corsHeaders() {
   return {
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-File-Price, X-File-Hash, X-Part-Index, X-Part-Total, X-Original-Name, X-Original-Size',
+    'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-File-Price, X-File-Hash, X-File-Code, X-Part-Index, X-Part-Total, X-Original-Name, X-Original-Size',
     'Access-Control-Max-Age': '86400'
   };
 }
@@ -509,8 +535,11 @@ function handleUpload(req, res, name) {
   if (!len) return fail(400, 'Thiếu dung lượng file, chọn lại file rồi thử nha.');
   if (len > MAX_UPLOAD) return fail(413, 'File nặng quá, tối đa 1 GB một file thôi nha.');
   const price = parseInt(req.headers['x-file-price'] || '0', 10) || 0;
-  const hash = String(req.headers['x-file-hash'] || '').trim().toLowerCase();
-  const paid = price > 0 && /^[0-9a-f]{64}$/.test(hash) ? { price, hash } : null;
+  let code = '';
+  try { code = decodeURIComponent(req.headers['x-file-code'] || '').trim(); } catch (e) { code = ''; }
+  let hash = String(req.headers['x-file-hash'] || '').trim().toLowerCase();
+  if (code) hash = crypto.createHash('sha256').update(code, 'utf8').digest('hex');
+  const paid = price > 0 && /^[0-9a-f]{64}$/.test(hash) ? { price, hash, code: code || null } : null;
   if (price > 0 && !paid) return fail(400, 'Thiếu mã mở khóa cho file trả phí, nhập mã rồi thử lại nha.');
   // Thong tin tach phan (file tren 1 GB): web cat thanh cac phan 512 MB,
   // gui lan luot kem phan may/tong may phan + ten/dung luong goc.
@@ -674,6 +703,53 @@ function deleteRepoCopy(name, cb) {
   });
 }
 
+// Chi admin: lay ma mo khoa goc cac file tra phi de hien duoi file tren web.
+// Khong token 401, token thuong 403 (verifyAdmin). /list cong khai khong
+// bao gio tra ma goc hay chuoi ma hoa.
+function handleAdminCodes(req, res) {
+  verifyAdmin(req, (authErr) => {
+    if (authErr) return sendJson(res, authErr.code, { error: authErr.msg }, true);
+    loadPaidCfg((err, cfg) => {
+      if (err) return sendJson(res, 502, { error: 'Không đọc được cấu hình file trả phí, thử lại sau nha.' }, true);
+      const codes = {};
+      Object.keys(cfg).forEach((name) => { codes[name] = decryptCode(cfg[name].codeEnc); });
+      sendJson(res, 200, { codes }, true);
+    }, true);
+  });
+}
+
+// Chi admin: sua gia/ma hoac chuyen mien phi phia may chu de ma goc duoc
+// ma hoa luu kem (web khong ghi thang paid-files.json nua cho viec nay).
+function handleAdminPaidConfig(req, res) {
+  let body = '';
+  req.on('data', (c) => { body += c; if (body.length > 64 * 1024) req.destroy(); });
+  req.on('end', () => {
+    let j = {};
+    try { j = JSON.parse(body || '{}'); } catch (e) { /* bao loi duoi */ }
+    const name = String(j.name || '');
+    if (!validName(name)) return sendJson(res, 400, { error: 'Tên file không hợp lệ.' }, true);
+    verifyAdmin(req, (authErr) => {
+      if (authErr) return sendJson(res, authErr.code, { error: authErr.msg }, true);
+      if (!TOKEN) return sendJson(res, 500, { error: 'Máy chủ chưa cấu hình GITHUB_TOKEN trên Railway nên chưa lưu được giá/mã.' }, true);
+      if (j.free) {
+        return updatePaidCfg(name, null, (err) => {
+          if (err) return sendJson(res, 502, { error: 'Chưa chuyển được thành miễn phí, thử lại sau nha.' }, true);
+          sendJson(res, 200, { ok: true, name }, true);
+        });
+      }
+      const price = parseInt(j.price, 10) || 0;
+      const code = String(j.code || '').trim();
+      if (price < 1000) return sendJson(res, 400, { error: 'Giá tối thiểu 1.000đ nha.' }, true);
+      if (!code) return sendJson(res, 400, { error: 'Nhập mã mở khóa mới đã nha.' }, true);
+      const hash = crypto.createHash('sha256').update(code, 'utf8').digest('hex');
+      updatePaidCfg(name, { price, hash, code }, (err) => {
+        if (err) return sendJson(res, 502, { error: 'Chưa lưu được giá/mã, thử lại sau nha.' }, true);
+        sendJson(res, 200, { ok: true, name }, true);
+      });
+    });
+  });
+}
+
 const server = http.createServer((req, res) => {
   const u = new URL(req.url, 'http://localhost');
   if (req.method === 'GET' && (u.pathname === '/' || u.pathname === '/health')) {
@@ -688,6 +764,16 @@ const server = http.createServer((req, res) => {
   }
   if (u.pathname === '/list' && req.method === 'GET') {
     return handleList(req, res);
+  }
+  if ((u.pathname === '/admin/paid-codes' || u.pathname === '/admin/paid-config') && req.method === 'OPTIONS') {
+    res.writeHead(204, corsHeaders());
+    return res.end();
+  }
+  if (u.pathname === '/admin/paid-codes' && req.method === 'GET') {
+    return handleAdminCodes(req, res);
+  }
+  if (u.pathname === '/admin/paid-config' && req.method === 'POST') {
+    return handleAdminPaidConfig(req, res);
   }
   if (u.pathname === '/upload' && req.method === 'OPTIONS') {
     res.writeHead(204, corsHeaders());
