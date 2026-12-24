@@ -513,16 +513,16 @@ function verifyAdmin(req, cb) {
   }
   const auth = req.headers['authorization'] || '';
   const m = /^Bearer\s+(.+)$/i.exec(auth);
-  if (!m) return cb({ code: 401, msg: 'Chưa đăng nhập admin, đăng nhập lại trên web rồi tải lên nha.' });
+  if (!m) return cb({ code: 401, msg: 'Chưa đăng nhập admin, đăng nhập lại trên web rồi thử lại nha.' });
   apiJson('GET', SUPABASE_URL + '/auth/v1/user',
     { 'apikey': SUPABASE_ANON_KEY, 'Authorization': 'Bearer ' + m[1].trim() }, null,
     (err, status, json) => {
       if (err) return cb({ code: 502, msg: 'Không kiểm tra được đăng nhập với Supabase, thử lại sau nha.' });
       if (status !== 200 || !json || !json.email) {
-        return cb({ code: 401, msg: 'Phiên đăng nhập hết hạn hoặc không hợp lệ, đăng nhập lại trên web rồi tải lên nha.' });
+        return cb({ code: 401, msg: 'Phiên đăng nhập hết hạn hoặc không hợp lệ, đăng nhập lại trên web rồi thử lại nha.' });
       }
       if (String(json.email).trim().toLowerCase() !== ADMIN_EMAIL) {
-        return cb({ code: 403, msg: 'Chỉ tài khoản admin mới tải file lên được nha.' });
+        return cb({ code: 403, msg: 'Chỉ tài khoản admin mới làm được việc này nha.' });
       }
       cb(null);
     });
@@ -750,6 +750,113 @@ function handleAdminPaidConfig(req, res) {
   });
 }
 
+// Xoa mot file trong thu muc files/ cua kho. Khong co (404) coi nhu da xoa.
+// cb(err, daXoaThat)
+function deleteRepoFileStrict(name, cb) {
+  const path = '/repos/' + REPO + '/contents/files/' + encodeURIComponent(name);
+  ghApi('GET', path + '?ref=' + encodeURIComponent(BRANCH), null, (err, status, json) => {
+    if (err) return cb(new Error('Không gọi được GitHub để xóa file, thử lại sau nha.'));
+    if (status === 404) return cb(null, false);
+    if (status === 401 || status === 403) {
+      return cb(new Error('Khóa GitHub phía máy chủ Giaulink sai, hết hạn hoặc chưa đủ quyền (lỗi ' + status + '), chủ web kiểm tra biến GITHUB_TOKEN trên Railway nha.'));
+    }
+    if (status !== 200 || !json || !json.sha) {
+      return cb(new Error('GitHub không cho tìm file để xóa (lỗi ' + status + '), thử lại sau nha.'));
+    }
+    ghApi('DELETE', path, { message: 'Xoa file ' + name, sha: json.sha, branch: BRANCH }, (err2, status2) => {
+      if (err2) return cb(new Error('Không gọi được GitHub để xóa file, thử lại sau nha.'));
+      if (status2 === 404) return cb(null, false);
+      if (status2 === 401 || status2 === 403) {
+        return cb(new Error('Khóa GitHub phía máy chủ Giaulink sai, hết hạn hoặc chưa đủ quyền (lỗi ' + status2 + '), chủ web kiểm tra biến GITHUB_TOKEN trên Railway nha.'));
+      }
+      if (status2 < 200 || status2 >= 300) {
+        return cb(new Error('GitHub từ chối xóa file (lỗi ' + status2 + '), thử lại sau nha.'));
+      }
+      cb(null, true);
+    });
+  });
+}
+
+// Xoa asset release theo ten. Khong co release/asset coi nhu da xoa.
+function deleteReleaseAssetStrict(name, cb) {
+  getRelease(false, (err, release) => {
+    if (err) return cb(new Error('Không đọc được kho file lớn trên GitHub để xóa, thử lại sau nha.'));
+    if (!release) return cb(null, false);
+    listAssets(release, (err2, assets) => {
+      if (err2) return cb(new Error('Không đọc được danh sách file lớn trên GitHub để xóa, thử lại sau nha.'));
+      const asset = assets.find((a) => a.name === name);
+      if (!asset) return cb(null, false);
+      ghApi('DELETE', '/repos/' + REPO + '/releases/assets/' + asset.id, null, (err3, status3) => {
+        if (err3) return cb(new Error('Không gọi được GitHub để xóa file, thử lại sau nha.'));
+        if (status3 === 404) return cb(null, false);
+        if (status3 === 401 || status3 === 403) {
+          return cb(new Error('Khóa GitHub phía máy chủ Giaulink sai, hết hạn hoặc chưa đủ quyền (lỗi ' + status3 + '), chủ web kiểm tra biến GITHUB_TOKEN trên Railway nha.'));
+        }
+        if (status3 < 200 || status3 >= 300) {
+          return cb(new Error('GitHub từ chối xóa file (lỗi ' + status3 + '), thử lại sau nha.'));
+        }
+        releaseCache = { at: 0, release: null };
+        cb(null, true);
+      });
+    });
+  });
+}
+
+// Chi admin: xoa file phia may chu bang GITHUB_TOKEN, web khong can khoa
+// GitHub trong trinh duyet nua. Xoa ca ban trong files/ lan asset release;
+// file tach phan xoa het cac phan + manifest; file tra phi go gia/ma.
+// File khong ton tai coi nhu da xoa (bam xoa hai lan khong bao loi).
+function handleAdminDelete(req, res) {
+  let body = '';
+  req.on('data', (c) => { body += c; if (body.length > 64 * 1024) req.destroy(); });
+  req.on('end', () => {
+    let j = {};
+    try { j = JSON.parse(body || '{}'); } catch (e) { /* bao loi duoi */ }
+    const name = String(j.name || '');
+    if (!validName(name)) return sendJson(res, 400, { error: 'Tên file không hợp lệ.' }, true);
+    verifyAdmin(req, (authErr) => {
+      if (authErr) return sendJson(res, authErr.code, { error: authErr.msg }, true);
+      if (!TOKEN) return sendJson(res, 500, { error: 'Máy chủ chưa cấu hình GITHUB_TOKEN trên Railway nên chưa xóa file được. Chủ web thêm biến GITHUB_TOKEN vào dịch vụ Giaulink rồi thử lại nha.' }, true);
+      loadSplitCfg((splitErr, splitCfg) => {
+        if (splitErr) return sendJson(res, 502, { error: 'Không đọc được danh sách file tách phần để xóa, thử lại sau nha.' }, true);
+        const entry = splitCfg[name] || null;
+        const targets = [name].concat(entry ? entry.parts : []);
+        let existed = false, i = 0;
+        (function next() {
+          if (i >= targets.length) return finish();
+          const target = targets[i++];
+          deleteRepoFileStrict(target, (err, deletedRepo) => {
+            if (err) return sendJson(res, 502, { error: err.message }, true);
+            if (deletedRepo) existed = true;
+            deleteReleaseAssetStrict(target, (err2, deletedAsset) => {
+              if (err2) return sendJson(res, 502, { error: err2.message }, true);
+              if (deletedAsset) existed = true;
+              next();
+            });
+          });
+        })();
+        function finish() {
+          const afterSplit = () => {
+            loadPaidCfg((paidErr, paidCfg) => {
+              if (paidErr) return sendJson(res, 502, { error: 'Đã xóa file nhưng chưa đọc được giá/mã để gỡ, thử lại sau nha.' }, true);
+              if (!paidCfg[name]) return sendJson(res, 200, { ok: true, name, existed }, true);
+              updatePaidCfg(name, null, (err) => {
+                if (err) return sendJson(res, 502, { error: 'Đã xóa file nhưng chưa gỡ được giá/mã trả phí, thử lại sau nha.' }, true);
+                sendJson(res, 200, { ok: true, name, existed: true }, true);
+              });
+            }, true);
+          };
+          if (!entry) return afterSplit();
+          updateSplitCfg((cfg) => { delete cfg[name]; }, (err) => {
+            if (err) return sendJson(res, 502, { error: 'Đã xóa các phần nhưng chưa gỡ được danh sách gộp file, thử lại sau nha.' }, true);
+            afterSplit();
+          });
+        }
+      }, true);
+    });
+  });
+}
+
 const server = http.createServer((req, res) => {
   const u = new URL(req.url, 'http://localhost');
   if (req.method === 'GET' && (u.pathname === '/' || u.pathname === '/health')) {
@@ -765,7 +872,7 @@ const server = http.createServer((req, res) => {
   if (u.pathname === '/list' && req.method === 'GET') {
     return handleList(req, res);
   }
-  if ((u.pathname === '/admin/paid-codes' || u.pathname === '/admin/paid-config') && req.method === 'OPTIONS') {
+  if ((u.pathname === '/admin/paid-codes' || u.pathname === '/admin/paid-config' || u.pathname === '/admin/delete-file') && req.method === 'OPTIONS') {
     res.writeHead(204, corsHeaders());
     return res.end();
   }
@@ -774,6 +881,9 @@ const server = http.createServer((req, res) => {
   }
   if (u.pathname === '/admin/paid-config' && req.method === 'POST') {
     return handleAdminPaidConfig(req, res);
+  }
+  if (u.pathname === '/admin/delete-file' && req.method === 'POST') {
+    return handleAdminDelete(req, res);
   }
   if (u.pathname === '/upload' && req.method === 'OPTIONS') {
     res.writeHead(204, corsHeaders());
