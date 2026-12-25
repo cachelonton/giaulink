@@ -1050,6 +1050,7 @@ function handleSepayWebhook(req, res) {
       return sendJson(res, 500, { success: false, error: 'server_not_configured' });
     }
     if (!sepayAuthOk(req)) {
+      console.error('SePay webhook bi tu choi 401: khoa API Key SePay gui khong khop SEPAY_WEBHOOK_API_KEY tren Railway');
       return sendJson(res, 401, { success: false, error: 'unauthorized' });
     }
     let payload = null;
