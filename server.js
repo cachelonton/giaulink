@@ -37,7 +37,6 @@ let releaseCache = { at: 0, release: null };
 let splitCache = { at: 0, cfg: null };
 let countsCache = { at: 0, cfg: null };
 let countsQueue = Promise.resolve(); // xep hang ghi luot tai, tranh ghi de nhau
-const attempts = new Map(); // ip -> {count, resetAt} chong do ma
 
 function transport(u) { return u.protocol === 'http:' ? http : https; }
 
@@ -101,42 +100,20 @@ function fileUrl(pathInRepo) {
   return RAW_BASE + '/' + REPO + '/' + BRANCH + '/' + enc;
 }
 
+// Cau hinh file tra phi chi con GIA. Ma mo khoa cu (hash/codeEnc trong
+// du lieu cu) khong doc, khong hien, khong dung nua: nguoi mua dung so du
+// tren web, mua mot lan la so huu vinh vien theo tai khoan.
 function normalizeCfg(data) {
   const out = {};
   if (!data) return out;
   const src = data.files || data;
-  if (Array.isArray(src)) {
-    src.forEach((it) => { if (it && it.name) out[it.name] = { price: it.price, hash: it.hash || it.codeHash, codeEnc: it.codeEnc || null }; });
-  } else if (typeof src === 'object') {
-    Object.keys(src).forEach((k) => { const v = src[k] || {}; out[k] = { price: v.price, hash: v.hash || v.codeHash, codeEnc: v.codeEnc || null }; });
-  }
+  const put = (name, v) => {
+    const price = parseInt(v && v.price, 10) || 0;
+    if (name && price > 0) out[name] = { price };
+  };
+  if (Array.isArray(src)) src.forEach((it) => { if (it && it.name) put(it.name, it); });
+  else if (typeof src === 'object') Object.keys(src).forEach((k) => put(k, src[k] || {}));
   return out;
-}
-
-// Ma mo khoa goc duoc ma hoa AES-256-GCM bang khoa dan tu GITHUB_TOKEN
-// (chi may chu Giaulink co) roi moi luu vao paid-files.json: kho cong khai
-// chi thay chuoi ma hoa, khong doc duoc ma. Doi GITHUB_TOKEN thi ma cu
-// khong giai duoc nua (admin sua ma lai la hien lai).
-function codeKey() {
-  return crypto.createHash('sha256').update('giaulink-code:' + TOKEN, 'utf8').digest();
-}
-function encryptCode(code) {
-  if (!TOKEN || !code) return null;
-  const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv('aes-256-gcm', codeKey(), iv);
-  const enc = Buffer.concat([cipher.update(String(code), 'utf8'), cipher.final()]);
-  const tag = cipher.getAuthTag();
-  return 'v1.' + iv.toString('base64url') + '.' + tag.toString('base64url') + '.' + enc.toString('base64url');
-}
-function decryptCode(codeEnc) {
-  if (!TOKEN || !codeEnc) return null;
-  try {
-    const parts = String(codeEnc).split('.');
-    if (parts.length !== 4 || parts[0] !== 'v1') return null;
-    const decipher = crypto.createDecipheriv('aes-256-gcm', codeKey(), Buffer.from(parts[1], 'base64url'));
-    decipher.setAuthTag(Buffer.from(parts[2], 'base64url'));
-    return Buffer.concat([decipher.update(Buffer.from(parts[3], 'base64url')), decipher.final()]).toString('utf8');
-  } catch (e) { return null; }
 }
 
 function loadPaidCfg(cb, force) {
@@ -159,7 +136,7 @@ function loadPaidCfg(cb, force) {
 }
 
 // Cap nhat paid-files.json phia may chu bang GITHUB_TOKEN.
-// paid = {price, hash} de dat tra phi, null de chuyen thanh mien phi.
+// paid = {price} de dat tra phi, null de chuyen thanh mien phi.
 function updatePaidCfg(name, paid, cb) {
   ghApi('GET', '/repos/' + REPO + '/contents/paid-files.json?ref=' + encodeURIComponent(BRANCH), null, (err, status, json) => {
     if (err) return cb(err);
@@ -170,7 +147,7 @@ function updatePaidCfg(name, paid, cb) {
     } else if (status !== 404) {
       return cb(new Error('doc paid-files.json loi ' + status));
     }
-    if (paid) cfg[name] = { price: paid.price, hash: paid.hash, codeEnc: paid.code ? encryptCode(paid.code) : (paid.codeEnc || null) }; else delete cfg[name];
+    if (paid) cfg[name] = { price: paid.price }; else delete cfg[name];
     const body = {
       message: 'Cap nhat gia/ma file tra phi',
       content: Buffer.from(JSON.stringify({ files: cfg }, null, 2), 'utf8').toString('base64'),
@@ -360,7 +337,7 @@ function corsHeaders() {
   return {
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-File-Price, X-File-Hash, X-File-Code, X-Part-Index, X-Part-Total, X-Original-Name, X-Original-Size',
+    'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-File-Price, X-Update-File, X-Part-Index, X-Part-Total, X-Original-Name, X-Original-Size',
     'Access-Control-Max-Age': '86400'
   };
 }
@@ -369,14 +346,6 @@ function validName(name) {
   return typeof name === 'string' && name.length > 0 && name.length <= 255 &&
     !name.includes('/') && !name.includes('\\') && !name.includes('..') &&
     !name.includes('\0') && name !== 'paid-files.json' && name !== 'download-counts.json';
-}
-
-function rateLimited(ip) {
-  const now = Date.now();
-  const a = attempts.get(ip);
-  if (!a || now > a.resetAt) { attempts.set(ip, { count: 1, resetAt: now + 10 * 60 * 1000 }); return false; }
-  a.count++;
-  return a.count > 30;
 }
 
 // Lay release tag "files" (cache 60 giay), tao moi neu chua co va co token.
@@ -538,7 +507,7 @@ function handleList(req, res) {
         const paid = paidCfg[a.name];
         return Object.assign({}, a, {
           downloads: countsCfg[a.name] || 0,
-          paid: paid && paid.hash ? { price: paid.price || 0, hash: paid.hash } : null
+          paid: paid && paid.price > 0 ? { price: paid.price } : null
         });
       });
     if (!repoOk && !releaseOk && !files.length) {
@@ -597,67 +566,91 @@ function handleList(req, res) {
   }, true);
 }
 
-function handleDownload(req, res, name, code) {
+// Tai file tra phi: phai dang nhap va DA MUA file bang so du (quyen so
+// huu vinh vien theo tai khoan, kiem tra phia Supabase bang khoa may chu),
+// hoac la admin. Khong con ma mo khoa. Token gui trong body POST (khong
+// nam tren URL). File mien phi tai thang nhu cu.
+function handleDownload(req, res, name, accessToken) {
   if (!validName(name)) return sendText(res, 400, 'Ten file khong hop le.');
   loadSplitCfg((splitErr, splitCfg) => {
     const entry = splitErr ? null : splitCfg[name];
     const isPart = !splitErr && Object.keys(splitCfg).some((k) => splitCfg[k].parts.includes(name));
     if (isPart) return sendText(res, 403, 'Day la mot phan cua file lon, hay tai file goc tren web nha.');
     loadPaidCfg((err, cfg) => {
-    if (err) return sendText(res, 502, 'Dich vu dang loi, thu lai sau nha.');
-    const paid = cfg[name];
-    if (paid && paid.hash) {
-      const ip = req.headers['x-forwarded-for'] || req.socket.remoteAddress || '?';
-      if (rateLimited(String(ip).split(',')[0].trim())) return sendText(res, 429, 'Thu ma qua nhieu lan, doi mot luc roi thu lai nha.');
-      if (!code) return sendText(res, 403, 'File tra phi, can ma mo khoa.');
-      const hash = crypto.createHash('sha256').update(String(code).trim(), 'utf8').digest('hex');
-      const a = Buffer.from(hash), b = Buffer.from(String(paid.hash).toLowerCase());
-      if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
-        return sendText(res, 403, 'Ma mo khoa chua dung.');
-      }
-    }
-    if (entry) return streamParts(res, name, entry, name);
-    streamFile(res, name, name);
-    });
+      if (err) return sendText(res, 502, 'Dich vu dang loi, thu lai sau nha.');
+      const paid = cfg[name];
+      const serve = () => {
+        if (entry) return streamParts(res, name, entry, name);
+        streamFile(res, name, name);
+      };
+      if (!paid || !(paid.price > 0)) return serve();
+      verifyUserToken(accessToken, (authErr, user) => {
+        if (authErr) return sendText(res, authErr.code, authErr.msg);
+        if (isAdminUser(user)) return serve();
+        checkFilePurchase(user.id, name, (chkErr, owned) => {
+          if (chkErr) return sendText(res, 502, 'Chua kiem tra duoc quyen tai file, thu lai sau nha.');
+          if (!owned) return sendText(res, 403, 'Ban chua mua file nay. Vao web bam Mua bang so du, mua mot lan la tai lai vinh vien nha.');
+          serve();
+        });
+      });
+    }, true);
   });
 }
 
-// Xac thuc admin: hoi Supabase Auth xem access token la cua ai,
-// email phai dung ADMIN_EMAIL.
-function verifyAdmin(req, cb) {
+// Xac thuc dang nhap: hoi Supabase Auth xem access token la cua ai.
+// Tra ve user {id, email}; khong tin bat ky thong tin nao trinh duyet khai.
+function verifyUserToken(token, cb) {
   if (!SUPABASE_URL || !SUPABASE_ANON_KEY) {
-    return cb({ code: 500, msg: 'Máy chủ chưa cấu hình SUPABASE_URL/SUPABASE_ANON_KEY trên Railway nên chưa tải file lên được. Chủ web thêm 2 biến này vào dịch vụ Giaulink rồi thử lại nha.' });
+    return cb({ code: 500, msg: 'Máy chủ chưa cấu hình SUPABASE_URL/SUPABASE_ANON_KEY trên Railway. Chủ web thêm 2 biến này vào dịch vụ Giaulink rồi thử lại nha.' });
   }
-  const auth = req.headers['authorization'] || '';
-  const m = /^Bearer\s+(.+)$/i.exec(auth);
-  if (!m) return cb({ code: 401, msg: 'Chưa đăng nhập admin, đăng nhập lại trên web rồi thử lại nha.' });
+  const t = String(token || '').trim();
+  if (!t) return cb({ code: 401, msg: 'Bạn cần đăng nhập Tài khoản Acloud trước nha.' });
   apiJson('GET', SUPABASE_URL + '/auth/v1/user',
-    { 'apikey': SUPABASE_ANON_KEY, 'Authorization': 'Bearer ' + m[1].trim() }, null,
+    { 'apikey': SUPABASE_ANON_KEY, 'Authorization': 'Bearer ' + t }, null,
     (err, status, json) => {
       if (err) return cb({ code: 502, msg: 'Không kiểm tra được đăng nhập với Supabase, thử lại sau nha.' });
-      if (status !== 200 || !json || !json.email) {
+      if (status !== 200 || !json || !json.id) {
         return cb({ code: 401, msg: 'Phiên đăng nhập hết hạn hoặc không hợp lệ, đăng nhập lại trên web rồi thử lại nha.' });
       }
-      if (String(json.email).trim().toLowerCase() !== ADMIN_EMAIL) {
-        return cb({ code: 403, msg: 'Chỉ tài khoản admin mới làm được việc này nha.' });
-      }
-      cb(null);
+      cb(null, json);
     });
 }
+function verifyUser(req, cb) {
+  const auth = req.headers['authorization'] || '';
+  const m = /^Bearer\s+(.+)$/i.exec(auth);
+  verifyUserToken(m ? m[1] : '', cb);
+}
+function isAdminUser(user) {
+  return !!(user && user.email && String(user.email).trim().toLowerCase() === ADMIN_EMAIL);
+}
+// Xac thuc admin: dang nhap + email dung ADMIN_EMAIL.
+function verifyAdmin(req, cb) {
+  verifyUser(req, (err, user) => {
+    if (err) return cb(err);
+    if (!isAdminUser(user)) return cb({ code: 403, msg: 'Chỉ tài khoản admin mới làm được việc này nha.' });
+    cb(null);
+  });
+}
 
+// Tai file len moi, hoac CAP NHAT file da co (header X-Update-File = ten
+// file goc can thay). Cap nhat giu nguyen gia/trang thai tra phi, luot tai
+// va quyen so huu cua nguoi da mua (quyen gan theo ten file + tai khoan).
+// File lon tach phan cap nhat duoc ca hai chieu don <-> tach phan, phan cu
+// thua bi xoa sach o finishUpload.
 function handleUpload(req, res, name) {
   const fail = (code, msg) => { req.resume(); sendJson(res, code, { error: msg }, true); };
   if (!validName(name)) return fail(400, 'Tên file không hợp lệ.');
   const len = Number(req.headers['content-length'] || 0);
   if (!len) return fail(400, 'Thiếu dung lượng file, chọn lại file rồi thử nha.');
   if (len > MAX_UPLOAD) return fail(413, 'File nặng quá, tối đa 1 GB một file thôi nha.');
+  let updateTarget = '';
+  try { updateTarget = decodeURIComponent(req.headers['x-update-file'] || '').trim(); } catch (e) { updateTarget = ''; }
+  const isUpdate = !!updateTarget;
+  if (isUpdate && !validName(updateTarget)) return fail(400, 'Tên file cần cập nhật không hợp lệ.');
   const price = parseInt(req.headers['x-file-price'] || '0', 10) || 0;
-  let code = '';
-  try { code = decodeURIComponent(req.headers['x-file-code'] || '').trim(); } catch (e) { code = ''; }
-  let hash = String(req.headers['x-file-hash'] || '').trim().toLowerCase();
-  if (code) hash = crypto.createHash('sha256').update(code, 'utf8').digest('hex');
-  const paid = price > 0 && /^[0-9a-f]{64}$/.test(hash) ? { price, hash, code: code || null } : null;
-  if (price > 0 && !paid) return fail(400, 'Thiếu mã mở khóa cho file trả phí, nhập mã rồi thử lại nha.');
+  if (!isUpdate && price > 0 && price < 1000) return fail(400, 'Giá file trả phí tối thiểu 1.000đ nha.');
+  // Cap nhat: bo qua gia trinh duyet gui, giu nguyen cau hinh tra phi cu.
+  const paid = !isUpdate && price >= 1000 ? { price } : null;
   // Thong tin tach phan (file tren 1 GB): web cat thanh cac phan 512 MB,
   // gui lan luot kem phan may/tong may phan + ten/dung luong goc.
   const partIndex = parseInt(req.headers['x-part-index'] || '0', 10) || 0;
@@ -672,6 +665,10 @@ function handleUpload(req, res, name) {
       return fail(400, 'Thông tin tách phần không hợp lệ, tải lại trang rồi thử lại nha.');
     }
     part = { index: partIndex, total: partTotal, originalName, originalSize };
+  }
+  if (isUpdate) {
+    const targetOk = part ? originalName === updateTarget : name === updateTarget;
+    if (!targetOk) return fail(400, 'File cập nhật phải giữ nguyên tên file cũ nha.');
   }
 
   // Chua doc body o day: trinh duyet gui file, may chu tam dung stream
@@ -688,7 +685,31 @@ function handleUpload(req, res, name) {
       listAssets(release, (err2, assets) => {
         if (err2) return fail(502, 'Không đọc được danh sách file cũ trên GitHub, thử lại sau nha.');
         const dup = assets.find((a) => a.name === name);
-        const startUpload = () => streamToGitHub(req, res, name, len, paid, release, part);
+        const startUpload = () => streamToGitHub(req, res, name, len, paid, release, part, isUpdate);
+        if (isUpdate) {
+          // Chi cap nhat file dang co that (ban don, ban tach phan,
+          // hoac ban cu trong thu muc files/).
+          return loadSplitCfg((splitErr, splitCfg) => {
+            const exists = (!splitErr && !!splitCfg[updateTarget]) ||
+              assets.some((a) => a.name === updateTarget || a.name.indexOf(updateTarget + '.part') === 0);
+            if (exists) {
+              if (!dup) return startUpload();
+              return ghApi('DELETE', '/repos/' + REPO + '/releases/assets/' + dup.id, null, (err3, status3) => {
+                if (err3 || (status3 !== 204 && status3 !== 404)) {
+                  return fail(502, 'Không xóa được bản cũ trên GitHub, thử lại sau nha.');
+                }
+                startUpload();
+              });
+            }
+            ghApi('GET', '/repos/' + REPO + '/contents/files/' + encodeURIComponent(updateTarget) +
+              '?ref=' + encodeURIComponent(BRANCH), null, (err4, status4) => {
+              if (err4 || status4 !== 200) {
+                return fail(404, 'Không tìm thấy file cũ để cập nhật, tải lại danh sách rồi thử lại nha.');
+              }
+              startUpload();
+            });
+          }, true);
+        }
         if (!dup) return startUpload();
         // Trung ten: xoa asset cu truoc roi moi tai ban moi len (ghi de).
         ghApi('DELETE', '/repos/' + REPO + '/releases/assets/' + dup.id, null, (err3, status3) => {
@@ -702,7 +723,7 @@ function handleUpload(req, res, name) {
   });
 }
 
-function streamToGitHub(req, res, name, len, paid, release, part) {
+function streamToGitHub(req, res, name, len, paid, release, part, isUpdate) {
   const uploadBase = String(release.upload_url).replace(/\{\?name,label\}$/, '');
   const url = uploadBase + '?name=' + encodeURIComponent(name);
   let u;
@@ -724,7 +745,7 @@ function streamToGitHub(req, res, name, len, paid, release, part) {
       // Xoa ban cu trong thu muc files/ (neu co) de danh sach/tai xuong
       // chi con ban moi nhat o release. Loi o buoc nay khong chan ket qua.
       deleteRepoCopy(name, () => {
-        finishUpload(res, name, paid, part);
+        finishUpload(res, name, paid, part, isUpdate);
       });
     });
   });
@@ -748,13 +769,19 @@ function streamToGitHub(req, res, name, len, paid, release, part) {
 
 
 // Sau khi mot phan/file don len xong: phan chua phai phan cuoi thi chi bao
-// ok; phan cuoi thi ghi manifest + gia/ma cho ten goc; file don thi go
+// ok; phan cuoi thi ghi manifest + gia cho ten goc; file don thi go
 // manifest cu (neu truoc do la file tach phan) + xoa cac phan cu.
-function finishUpload(res, name, paid, part) {
+// Cap nhat (isUpdate) thi KHONG dong vao cau hinh gia: gia/trang thai tra
+// phi, luot tai va quyen mua cua nguoi da mua giu nguyen.
+function finishUpload(res, name, paid, part, isUpdate) {
   const warnPaid = () => sendJson(res, 200, {
     ok: true, name,
-    warning: 'File đã tải lên nhưng chưa lưu được giá/mã trả phí, vào phần sửa giá/mã trên web lưu lại nha.'
+    warning: 'File đã tải lên nhưng chưa lưu được giá trả phí, vào phần sửa giá trên web lưu lại nha.'
   }, true);
+  const applyPaid = (target, done) => {
+    if (isUpdate) return done();
+    updatePaidCfg(target, paid, (cfgErr) => { if (cfgErr) return warnPaid(); done(); });
+  };
   if (part && part.index < part.total) {
     return sendJson(res, 200, { ok: true, name, part: part.index, total: part.total }, true);
   }
@@ -771,11 +798,11 @@ function finishUpload(res, name, paid, part) {
         }, true);
       }
       const oldParts = old && old[part.originalName] ? old[part.originalName].parts.filter((x) => !parts.includes(x)) : [];
-      deleteAssetsByName(oldParts, () => {
+      // Xoa phan cu thua + ban don cu cung ten goc (cap nhat don -> tach phan).
+      deleteAssetsByName(oldParts.concat([part.originalName]), () => {
         deleteRepoCopy(part.originalName, () => {
-          updatePaidCfg(part.originalName, paid, (cfgErr) => {
-            if (cfgErr) return warnPaid();
-            sendJson(res, 200, { ok: true, name: part.originalName }, true);
+          applyPaid(part.originalName, () => {
+            sendJson(res, 200, { ok: true, name: part.originalName, updated: !!isUpdate }, true);
           });
         });
       });
@@ -784,9 +811,8 @@ function finishUpload(res, name, paid, part) {
   updateSplitCfg((cfg) => { delete cfg[name]; }, (splitErr, old) => {
     const oldParts = !splitErr && old && old[name] ? old[name].parts : [];
     deleteAssetsByName(oldParts, () => {
-      updatePaidCfg(name, paid, (cfgErr) => {
-        if (cfgErr) return warnPaid();
-        sendJson(res, 200, { ok: true, name }, true);
+      applyPaid(name, () => {
+        sendJson(res, 200, { ok: true, name, updated: !!isUpdate }, true);
       });
     });
   });
@@ -794,6 +820,11 @@ function finishUpload(res, name, paid, part) {
 
 function deleteAssetsByName(names, cb) {
   if (!names || !names.length) return cb();
+  // Xoa ca ban cu trong thu muc files/ cua cac phan thua.
+  let repoPending = names.length;
+  names.forEach((n) => deleteRepoCopy(n, () => { if (--repoPending === 0) deleteReleaseAssetsByName(names, cb); }));
+}
+function deleteReleaseAssetsByName(names, cb) {
   getRelease(false, (err, release) => {
     if (err || !release) return cb();
     listAssets(release, (err2, assets) => {
@@ -820,23 +851,8 @@ function deleteRepoCopy(name, cb) {
   });
 }
 
-// Chi admin: lay ma mo khoa goc cac file tra phi de hien duoi file tren web.
-// Khong token 401, token thuong 403 (verifyAdmin). /list cong khai khong
-// bao gio tra ma goc hay chuoi ma hoa.
-function handleAdminCodes(req, res) {
-  verifyAdmin(req, (authErr) => {
-    if (authErr) return sendJson(res, authErr.code, { error: authErr.msg }, true);
-    loadPaidCfg((err, cfg) => {
-      if (err) return sendJson(res, 502, { error: 'Không đọc được cấu hình file trả phí, thử lại sau nha.' }, true);
-      const codes = {};
-      Object.keys(cfg).forEach((name) => { codes[name] = decryptCode(cfg[name].codeEnc); });
-      sendJson(res, 200, { codes }, true);
-    }, true);
-  });
-}
-
-// Chi admin: sua gia/ma hoac chuyen mien phi phia may chu de ma goc duoc
-// ma hoa luu kem (web khong ghi thang paid-files.json nua cho viec nay).
+// Chi admin: sua gia hoac chuyen mien phi phia may chu
+// (web khong ghi thang paid-files.json).
 function handleAdminPaidConfig(req, res) {
   let body = '';
   req.on('data', (c) => { body += c; if (body.length > 64 * 1024) req.destroy(); });
@@ -847,7 +863,7 @@ function handleAdminPaidConfig(req, res) {
     if (!validName(name)) return sendJson(res, 400, { error: 'Tên file không hợp lệ.' }, true);
     verifyAdmin(req, (authErr) => {
       if (authErr) return sendJson(res, authErr.code, { error: authErr.msg }, true);
-      if (!TOKEN) return sendJson(res, 500, { error: 'Máy chủ chưa cấu hình GITHUB_TOKEN trên Railway nên chưa lưu được giá/mã.' }, true);
+      if (!TOKEN) return sendJson(res, 500, { error: 'Máy chủ chưa cấu hình GITHUB_TOKEN trên Railway nên chưa lưu được giá.' }, true);
       if (j.free) {
         return updatePaidCfg(name, null, (err) => {
           if (err) return sendJson(res, 502, { error: 'Chưa chuyển được thành miễn phí, thử lại sau nha.' }, true);
@@ -855,12 +871,9 @@ function handleAdminPaidConfig(req, res) {
         });
       }
       const price = parseInt(j.price, 10) || 0;
-      const code = String(j.code || '').trim();
       if (price < 1000) return sendJson(res, 400, { error: 'Giá tối thiểu 1.000đ nha.' }, true);
-      if (!code) return sendJson(res, 400, { error: 'Nhập mã mở khóa mới đã nha.' }, true);
-      const hash = crypto.createHash('sha256').update(code, 'utf8').digest('hex');
-      updatePaidCfg(name, { price, hash, code }, (err) => {
-        if (err) return sendJson(res, 502, { error: 'Chưa lưu được giá/mã, thử lại sau nha.' }, true);
+      updatePaidCfg(name, { price }, (err) => {
+        if (err) return sendJson(res, 502, { error: 'Chưa lưu được giá, thử lại sau nha.' }, true);
         sendJson(res, 200, { ok: true, name }, true);
       });
     });
@@ -921,7 +934,7 @@ function deleteReleaseAssetStrict(name, cb) {
 
 // Chi admin: xoa file phia may chu bang GITHUB_TOKEN, web khong can khoa
 // GitHub trong trinh duyet nua. Xoa ca ban trong files/ lan asset release;
-// file tach phan xoa het cac phan + manifest; file tra phi go gia/ma.
+// file tach phan xoa het cac phan + manifest; file tra phi go gia.
 // File khong ton tai coi nhu da xoa (bam xoa hai lan khong bao loi).
 function handleAdminDelete(req, res) {
   let body = '';
@@ -955,12 +968,12 @@ function handleAdminDelete(req, res) {
         function finish() {
           const afterSplit = () => {
             loadPaidCfg((paidErr, paidCfg) => {
-              if (paidErr) return sendJson(res, 502, { error: 'Đã xóa file nhưng chưa đọc được giá/mã để gỡ, thử lại sau nha.' }, true);
+              if (paidErr) return sendJson(res, 502, { error: 'Đã xóa file nhưng chưa đọc được giá để gỡ, thử lại sau nha.' }, true);
               if (!paidCfg[name]) {
                 return removeDownloadCount(name, () => sendJson(res, 200, { ok: true, name, existed }, true));
               }
               updatePaidCfg(name, null, (err) => {
-                if (err) return sendJson(res, 502, { error: 'Đã xóa file nhưng chưa gỡ được giá/mã trả phí, thử lại sau nha.' }, true);
+                if (err) return sendJson(res, 502, { error: 'Đã xóa file nhưng chưa gỡ được giá trả phí, thử lại sau nha.' }, true);
                 removeDownloadCount(name, () => sendJson(res, 200, { ok: true, name, existed: true }, true));
               });
             }, true);
@@ -976,6 +989,101 @@ function handleAdminDelete(req, res) {
   });
 }
 
+
+
+// ===== Mua file tra phi bang so du: mua mot lan, so huu vinh vien =====
+// Gia doc tu cau hinh phia may chu (paid-files.json), trinh duyet chi gui
+// ten file + phien dang nhap. Tru tien + ghi quyen so huu nam trong ham
+// purchase_paid_file phia Supabase (khoa dong vi, chong tru trung khi bam
+// nhieu lan/mang loi). Admin tai mien phi, khong can mua.
+function supabaseRpc(fn, args, cb) {
+  if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
+    return cb(new Error('may chu chua cau hinh khoa bi mat Supabase'));
+  }
+  apiJson('POST', SUPABASE_URL + '/rest/v1/rpc/' + fn,
+    supabaseServiceHeaders(), args, (err, status, json) => {
+      if (err) return cb(err);
+      if (status < 200 || status >= 300) {
+        return cb(new Error('Supabase tu choi ' + fn + ' (loi ' + status + ')'));
+      }
+      const row = Array.isArray(json) ? json[0] : json;
+      cb(null, row);
+    });
+}
+function checkFilePurchase(userId, name, cb) {
+  supabaseRpc('check_file_purchase', { p_user_id: userId, p_file_name: name }, (err, row) => {
+    if (err) return cb(err);
+    cb(null, !!(row && row.owned));
+  });
+}
+function readJsonBody(req, cb) {
+  let body = '';
+  req.on('data', (c) => { body += c; if (body.length > 64 * 1024) req.destroy(); });
+  req.on('end', () => {
+    let j = {};
+    try { j = JSON.parse(body || '{}'); } catch (e) { /* bao loi o handler */ }
+    cb(j);
+  });
+}
+function handlePurchase(req, res) {
+  readJsonBody(req, (j) => {
+    const name = String(j.name || '');
+    if (!validName(name)) return sendJson(res, 400, { error: 'Tên file không hợp lệ.' }, true);
+    verifyUser(req, (authErr, user) => {
+      if (authErr) return sendJson(res, authErr.code, { error: authErr.msg }, true);
+      loadPaidCfg((err, cfg) => {
+        if (err) return sendJson(res, 502, { error: 'Chưa đọc được giá file, thử lại sau nha.' }, true);
+        const paid = cfg[name];
+        if (!paid || !(paid.price > 0)) {
+          return sendJson(res, 400, { error: 'File này không phải file trả phí, cứ tải xuống miễn phí nha.' }, true);
+        }
+        if (isAdminUser(user)) {
+          return sendJson(res, 200, { ok: true, status: 'admin', name, price: paid.price }, true);
+        }
+        supabaseRpc('purchase_paid_file',
+          { p_user_id: user.id, p_file_name: name, p_price: paid.price }, (rpcErr, row) => {
+            if (rpcErr || !row || !row.status) {
+              console.error('Mua file chua duoc ' + name + ': ' + (rpcErr && rpcErr.message));
+              return sendJson(res, 502, { error: 'Chưa mua được file, thử lại sau nha. Nếu số dư đã bị trừ thì bấm mua lại sẽ không trừ thêm.' }, true);
+            }
+            if (row.status === 'insufficient_balance') {
+              return sendJson(res, 402, {
+                error: 'Số dư không đủ để mua file này. Nạp thêm tiền rồi mua lại nha.',
+                status: row.status, balance: Number(row.balance) || 0, price: paid.price
+              }, true);
+            }
+            sendJson(res, 200, {
+              ok: true, status: row.status, name,
+              price: Number(row.price_paid) || paid.price,
+              balance: Number(row.balance) || 0
+            }, true);
+          });
+      }, true);
+    });
+  });
+}
+// Danh sach file tai khoan da mua (de web hien Da mua / nut Tai xuong
+// tren moi may dang nhap). Admin tra admin:true, tai moi file mien phi.
+function handleMyPurchases(req, res) {
+  verifyUser(req, (authErr, user) => {
+    if (authErr) return sendJson(res, authErr.code, { error: authErr.msg }, true);
+    if (isAdminUser(user)) return sendJson(res, 200, { admin: true, purchases: [] }, true);
+    if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
+      return sendJson(res, 500, { error: 'Máy chủ chưa cấu hình khóa bí mật Supabase trên Railway.' }, true);
+    }
+    apiJson('GET', SUPABASE_URL + '/rest/v1/file_purchases?user_id=eq.' +
+      encodeURIComponent(user.id) + '&select=file_name,price_paid,purchased_at',
+      supabaseServiceHeaders(), null, (err, status, json) => {
+        if (err || status < 200 || status >= 300 || !Array.isArray(json)) {
+          return sendJson(res, 502, { error: 'Chưa tải được danh sách file đã mua, thử lại sau nha.' }, true);
+        }
+        sendJson(res, 200, {
+          admin: false,
+          purchases: json.map((r) => ({ name: r.file_name, price: Number(r.price_paid) || 0 }))
+        }, true);
+      });
+  });
+}
 
 // ===== Nap tien chuyen khoan tu dong cong so du qua SePay =====
 // SePay bao tien vao bang POST /sepay-webhook kem header
@@ -1116,12 +1224,16 @@ const server = http.createServer((req, res) => {
   if (u.pathname === '/list' && req.method === 'GET') {
     return handleList(req, res);
   }
-  if ((u.pathname === '/admin/paid-codes' || u.pathname === '/admin/paid-config' || u.pathname === '/admin/delete-file') && req.method === 'OPTIONS') {
+  if ((u.pathname === '/purchase' || u.pathname === '/my-purchases' ||
+       u.pathname === '/admin/paid-config' || u.pathname === '/admin/delete-file') && req.method === 'OPTIONS') {
     res.writeHead(204, corsHeaders());
     return res.end();
   }
-  if (u.pathname === '/admin/paid-codes' && req.method === 'GET') {
-    return handleAdminCodes(req, res);
+  if (u.pathname === '/purchase' && req.method === 'POST') {
+    return handlePurchase(req, res);
+  }
+  if (u.pathname === '/my-purchases' && req.method === 'GET') {
+    return handleMyPurchases(req, res);
   }
   if (u.pathname === '/admin/paid-config' && req.method === 'POST') {
     return handleAdminPaidConfig(req, res);
@@ -1143,13 +1255,14 @@ const server = http.createServer((req, res) => {
     let body = '';
     req.on('data', (c) => { body += c; if (body.length > 64 * 1024) req.destroy(); });
     req.on('end', () => {
-      let name = '', code = '';
+      let name = '', token = '';
       const ct = req.headers['content-type'] || '';
       try {
-        if (ct.includes('application/json')) { const j = JSON.parse(body || '{}'); name = j.name || ''; code = j.code || ''; }
-        else { const p = new URLSearchParams(body); name = p.get('name') || ''; code = p.get('code') || ''; }
+        if (ct.includes('application/json')) { const j = JSON.parse(body || '{}'); name = j.name || ''; token = j.access_token || ''; }
+        else { const p = new URLSearchParams(body); name = p.get('name') || ''; token = p.get('access_token') || ''; }
       } catch (e) { /* de rong, se bao loi ten file */ }
-      handleDownload(req, res, name, code);
+      const auth = /^Bearer\s+(.+)$/i.exec(req.headers['authorization'] || '');
+      handleDownload(req, res, name, token || (auth ? auth[1] : ''));
     });
     return;
   }
