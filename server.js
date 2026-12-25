@@ -20,7 +20,10 @@ const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY || '';
 // tao webhook tren SePay (SePay gui kem header Authorization: Apikey <khoa>).
 const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_SECRET_KEY || '';
 const SEPAY_WEBHOOK_API_KEY = process.env.SEPAY_WEBHOOK_API_KEY || '';
-const SEPAY_BANK_ACCOUNT = String(process.env.SEPAY_BANK_ACCOUNT || '').replace(/\D/g, '');
+const SEPAY_BANK_ACCOUNT = String(process.env.SEPAY_BANK_ACCOUNT || '').replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+// Tai khoan ao VA chinh thuc cua SePay (nhan tien nap tren web). De trong
+// bien SEPAY_VA_ACCOUNT thi dung so VA hien tai; doi VA thi dat bien moi.
+const SEPAY_VA_ACCOUNT = String(process.env.SEPAY_VA_ACCOUNT || 'VQRQAKQHE4338').replace(/[^A-Za-z0-9]/g, '').toUpperCase();
 const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'buimanhtien201209@gmail.com').trim().toLowerCase();
 const API_BASE = (process.env.GITHUB_API_URL || 'https://api.github.com').replace(/\/+$/, '');
 const RAW_BASE = (process.env.GITHUB_RAW_URL || 'https://raw.githubusercontent.com').replace(/\/+$/, '');
@@ -1065,8 +1068,14 @@ function handleSepayWebhook(req, res) {
       sendJson(res, 200, { success: true, ignored: reason });
     };
     if (String(payload.transferType || '').toLowerCase() !== 'in') return ignore('not_money_in');
-    const account = String(payload.accountNumber || '').replace(/\D/g, '');
-    if (!account || account !== SEPAY_BANK_ACCOUNT) return ignore('wrong_account');
+    // Giao dich VA: accountNumber thuong la so chinh, subAccount la so VA;
+    // mot so truong hop accountNumber lai la chinh so VA. Chap nhan khi mot
+    // trong hai khop so chinh da cau hinh hoac so VA.
+    const normAcct = (v) => String(v || '').replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+    const account = normAcct(payload.accountNumber);
+    const subAccount = normAcct(payload.subAccount);
+    const accepted = [SEPAY_BANK_ACCOUNT, SEPAY_VA_ACCOUNT].filter(Boolean);
+    if (!accepted.includes(account) && !accepted.includes(subAccount)) return ignore('wrong_account');
     const amount = Number(payload.transferAmount);
     if (!Number.isInteger(amount) || amount <= 0 || amount > 500000000) return ignore('invalid_amount');
     if (payload.id === undefined || payload.id === null || String(payload.id).trim() === '') {
