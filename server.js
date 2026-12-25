@@ -14,6 +14,13 @@ const BRANCH = process.env.GITHUB_BRANCH || 'main';
 const TOKEN = process.env.GITHUB_TOKEN || '';
 const SUPABASE_URL = (process.env.SUPABASE_URL || '').replace(/\/+$/, '');
 const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY || '';
+// Nap tien SePay: khoa bi mat chi dat tren Railway, khong ghi cung trong code.
+// SUPABASE_SERVICE_ROLE_KEY nhan ca khoa secret moi (sb_secret_...) lan
+// khoa service_role cu dang JWT. SEPAY_WEBHOOK_API_KEY la khoa tu dat khi
+// tao webhook tren SePay (SePay gui kem header Authorization: Apikey <khoa>).
+const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_SECRET_KEY || '';
+const SEPAY_WEBHOOK_API_KEY = process.env.SEPAY_WEBHOOK_API_KEY || '';
+const SEPAY_BANK_ACCOUNT = String(process.env.SEPAY_BANK_ACCOUNT || '').replace(/\D/g, '');
 const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'buimanhtien201209@gmail.com').trim().toLowerCase();
 const API_BASE = (process.env.GITHUB_API_URL || 'https://api.github.com').replace(/\/+$/, '');
 const RAW_BASE = (process.env.GITHUB_RAW_URL || 'https://raw.githubusercontent.com').replace(/\/+$/, '');
@@ -966,6 +973,121 @@ function handleAdminDelete(req, res) {
   });
 }
 
+
+// ===== Nap tien chuyen khoan tu dong cong so du qua SePay =====
+// SePay bao tien vao bang POST /sepay-webhook kem header
+// Authorization: Apikey <SEPAY_WEBHOOK_API_KEY>. May chu chi cong tien khi:
+// dung khoa bi mat, transferType='in', dung so tai khoan nhan da cau hinh,
+// noi dung chuyen khoan chua ma nap rieng cua mot tai khoan (NAP + 16 hex).
+// Viec cong tien + ghi lich su + chong cong trung theo ma giao dich SePay
+// nam trong ham credit_wallet_topup phia Supabase, chi goi duoc bang khoa
+// bi mat phia may chu (service_role), trinh duyet khong goi duoc.
+function timingSafeEqualText(a, b) {
+  const ba = Buffer.from(String(a || ''), 'utf8');
+  const bb = Buffer.from(String(b || ''), 'utf8');
+  if (ba.length !== bb.length || ba.length === 0) return false;
+  return crypto.timingSafeEqual(ba, bb);
+}
+
+function sepayAuthOk(req) {
+  if (!SEPAY_WEBHOOK_API_KEY) return false;
+  const auth = String(req.headers['authorization'] || '').trim();
+  const m = /^Apikey\s+(.+)$/i.exec(auth);
+  return !!m && timingSafeEqualText(m[1].trim(), SEPAY_WEBHOOK_API_KEY);
+}
+
+// Ma nap nam trong noi dung chuyen khoan; ngan hang co the chen dau cach,
+// xuong dong, chu thuong hoac them chu phia truoc/sau. Bo het ky tu khong
+// phai chu/so roi tim dung dang NAP + 16 ky tu hex.
+function extractTopupCode(payload) {
+  const raw = [payload && payload.code, payload && payload.content,
+    payload && payload.description].filter(Boolean).join(' ');
+  const compact = raw.toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const m = /NAP[0-9A-F]{16}/.exec(compact);
+  return m ? m[0] : '';
+}
+
+function supabaseServiceHeaders() {
+  const h = { 'apikey': SUPABASE_SERVICE_ROLE_KEY };
+  // Khoa secret moi (sb_secret_...) chi gui o header apikey, gui dang
+  // Bearer se bi Supabase tu choi vi khong phai JWT. Khoa service_role cu
+  // dang JWT thi gui ca hai header nhu truoc.
+  if (!SUPABASE_SERVICE_ROLE_KEY.startsWith('sb_secret_')) {
+    h['Authorization'] = 'Bearer ' + SUPABASE_SERVICE_ROLE_KEY;
+  }
+  return h;
+}
+
+function creditTopup(payload, code, amount, cb) {
+  apiJson('POST', SUPABASE_URL + '/rest/v1/rpc/credit_wallet_topup',
+    supabaseServiceHeaders(), {
+      p_sepay_transaction_id: String(payload.id),
+      p_topup_code: code,
+      p_amount: amount,
+      p_reference_code: payload.referenceCode ? String(payload.referenceCode) : null,
+      p_transfer_content: String(payload.content || payload.description || '').slice(0, 500),
+      p_bank_account: String(payload.accountNumber || '')
+    }, (err, status, json) => {
+      if (err) return cb(err);
+      if (status < 200 || status >= 300) {
+        return cb(new Error('Supabase tu choi cong tien (loi ' + status + ')'));
+      }
+      const row = Array.isArray(json) ? json[0] : json;
+      if (!row || !row.status) return cb(new Error('Supabase tra ket qua cong tien khong ro'));
+      cb(null, row);
+    });
+}
+
+function handleSepayWebhook(req, res) {
+  let body = '';
+  req.on('data', (c) => {
+    body += c;
+    if (body.length > 256 * 1024) req.destroy();
+  });
+  req.on('end', () => {
+    if (!SEPAY_WEBHOOK_API_KEY || !SEPAY_BANK_ACCOUNT || !SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
+      console.error('SePay webhook: may chu chua du bien SEPAY_WEBHOOK_API_KEY/SEPAY_BANK_ACCOUNT/SUPABASE_URL/SUPABASE_SERVICE_ROLE_KEY');
+      return sendJson(res, 500, { success: false, error: 'server_not_configured' });
+    }
+    if (!sepayAuthOk(req)) {
+      return sendJson(res, 401, { success: false, error: 'unauthorized' });
+    }
+    let payload = null;
+    try { payload = JSON.parse(body || '{}'); } catch (e) { /* bao loi duoi */ }
+    if (!payload || typeof payload !== 'object') {
+      return sendJson(res, 400, { success: false, error: 'invalid_json' });
+    }
+    // Cac truong hop bo qua tra 200 success:true de SePay khong gui lai:
+    // gui lai cung khong doi ket qua (tien ra, sai tai khoan, khong co ma nap).
+    const ignore = (reason) => {
+      console.log('SePay webhook bo qua giao dich ' + (payload.id || '?') + ': ' + reason);
+      sendJson(res, 200, { success: true, ignored: reason });
+    };
+    if (String(payload.transferType || '').toLowerCase() !== 'in') return ignore('not_money_in');
+    const account = String(payload.accountNumber || '').replace(/\D/g, '');
+    if (!account || account !== SEPAY_BANK_ACCOUNT) return ignore('wrong_account');
+    const amount = Number(payload.transferAmount);
+    if (!Number.isInteger(amount) || amount <= 0 || amount > 500000000) return ignore('invalid_amount');
+    if (payload.id === undefined || payload.id === null || String(payload.id).trim() === '') {
+      return ignore('missing_transaction_id');
+    }
+    const code = extractTopupCode(payload);
+    if (!code) return ignore('no_topup_code');
+    creditTopup(payload, code, amount, (err, row) => {
+      if (err) {
+        // Loi tam thoi phia Supabase/mang: tra 500 de SePay tu gui lai,
+        // ham cong tien chong trung nen gui lai khong cong hai lan.
+        console.error('SePay webhook chua cong duoc giao dich ' + payload.id + ': ' + err.message);
+        return sendJson(res, 500, { success: false, error: 'credit_failed' });
+      }
+      if (row.status === 'code_not_found') return ignore('code_not_found');
+      console.log('SePay webhook giao dich ' + payload.id + ': ' + row.status +
+        ' +' + amount + 'd, so du moi ' + row.balance + 'd');
+      sendJson(res, 200, { success: true, status: row.status });
+    });
+  });
+}
+
 const server = http.createServer((req, res) => {
   const u = new URL(req.url, 'http://localhost');
   if (req.method === 'GET' && (u.pathname === '/' || u.pathname === '/health')) {
@@ -973,6 +1095,9 @@ const server = http.createServer((req, res) => {
     return res.end('<!doctype html><html lang="vi"><meta charset="utf-8"><title>Giau link tai file</title>' +
       '<body style="font-family:sans-serif;text-align:center;padding:40px"><h2>✅ Dich vu giau link dang chay</h2>' +
       '<p>Day la may chu trung gian tai file cho web cua Tien.</p></body></html>');
+  }
+  if (u.pathname === '/sepay-webhook' && req.method === 'POST') {
+    return handleSepayWebhook(req, res);
   }
   if (u.pathname === '/list' && req.method === 'OPTIONS') {
     res.writeHead(204, corsHeaders());
