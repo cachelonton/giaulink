@@ -23,7 +23,7 @@ const SEPAY_WEBHOOK_API_KEY = process.env.SEPAY_WEBHOOK_API_KEY || '';
 const SEPAY_BANK_ACCOUNT = String(process.env.SEPAY_BANK_ACCOUNT || '').replace(/[^A-Za-z0-9]/g, '').toUpperCase();
 // Tai khoan ao VA chinh thuc cua SePay (nhan tien nap tren web). De trong
 // bien SEPAY_VA_ACCOUNT thi dung so VA hien tai; doi VA thi dat bien moi.
-const SEPAY_VA_ACCOUNT = String(process.env.SEPAY_VA_ACCOUNT || 'VQRQAKQHE4338').replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+const SEPAY_VA_ACCOUNT = String(process.env.SEPAY_VA_ACCOUNT || 'VQRQAOSDG1411').replace(/[^A-Za-z0-9]/g, '').toUpperCase();
 const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'buimanhtien201209@gmail.com').trim().toLowerCase();
 const API_BASE = (process.env.GITHUB_API_URL || 'https://api.github.com').replace(/\/+$/, '');
 const RAW_BASE = (process.env.GITHUB_RAW_URL || 'https://raw.githubusercontent.com').replace(/\/+$/, '');
