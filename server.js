@@ -7,6 +7,7 @@
 const http = require('http');
 const https = require('https');
 const crypto = require('crypto');
+const zlib = require('zlib');
 
 const PORT = process.env.PORT || 8080;
 const REPO = process.env.GITHUB_REPO || 'cachelonton/web-buimanhtien';
@@ -137,7 +138,7 @@ function loadPaidCfg(cb, force) {
 
 // Cap nhat paid-files.json phia may chu bang GITHUB_TOKEN.
 // paid = {price} de dat tra phi, null de chuyen thanh mien phi.
-function updatePaidCfg(name, paid, cb) {
+function updatePaidCfgMutator(mutator, cb) {
   ghApi('GET', '/repos/' + REPO + '/contents/paid-files.json?ref=' + encodeURIComponent(BRANCH), null, (err, status, json) => {
     if (err) return cb(err);
     let cfg = {}, sha = null;
@@ -147,9 +148,9 @@ function updatePaidCfg(name, paid, cb) {
     } else if (status !== 404) {
       return cb(new Error('doc paid-files.json loi ' + status));
     }
-    if (paid) cfg[name] = { price: paid.price }; else delete cfg[name];
+    if (mutator(cfg) === false) { paidCache = { at: Date.now(), cfg }; return cb(null); }
     const body = {
-      message: 'Cap nhat gia/ma file tra phi',
+      message: 'Cap nhat gia file tra phi',
       content: Buffer.from(JSON.stringify({ files: cfg }, null, 2), 'utf8').toString('base64'),
       branch: BRANCH
     };
@@ -161,6 +162,11 @@ function updatePaidCfg(name, paid, cb) {
       cb(null);
     });
   });
+}
+function updatePaidCfg(name, paid, cb) {
+  updatePaidCfgMutator((cfg) => {
+    if (paid) cfg[name] = { price: paid.price }; else delete cfg[name];
+  }, cb);
 }
 
 // Manifest file tach phan: split-files.json {files:{tenGoc:{size,parts:[...]}}}
@@ -317,6 +323,18 @@ function removeDownloadCount(name, cb) {
   })).catch(() => {}).then(() => cb());
 }
 
+// Doi ten khoa luot tai khi admin doi ten file: giu nguyen so luot.
+function renameDownloadCount(oldName, newName, cb) {
+  if (!TOKEN || oldName === newName) return cb();
+  countsQueue = countsQueue.then(() => new Promise((resolve) => {
+    updateCounts((cfg) => {
+      if (!Object.prototype.hasOwnProperty.call(cfg, oldName)) return false;
+      cfg[newName] = (cfg[newName] || 0) + cfg[oldName];
+      delete cfg[oldName];
+    }, (err) => resolve(err || null));
+  })).catch((e) => e).then((err) => cb(err || null));
+}
+
 function partName(original, index) {
   return original + '.part' + String(index).padStart(3, '0');
 }
@@ -345,7 +363,8 @@ function corsHeaders() {
 function validName(name) {
   return typeof name === 'string' && name.length > 0 && name.length <= 255 &&
     !name.includes('/') && !name.includes('\\') && !name.includes('..') &&
-    !name.includes('\0') && name !== 'paid-files.json' && name !== 'download-counts.json';
+    !name.includes('\0') && !/[\u0000-\u001f\u007f]/.test(name) &&
+    name !== 'paid-files.json' && name !== 'download-counts.json' && name !== 'split-files.json';
 }
 
 // Lay release tag "files" (cache 60 giay), tao moi neu chua co va co token.
@@ -991,6 +1010,654 @@ function handleAdminDelete(req, res) {
 
 
 
+// ===== Chinh sua tep / giai nen zip / sao luu (chi admin) =====
+const UNZIP_MAX_ZIP = 100 * 1024 * 1024;      // file zip toi da 100 MB
+const UNZIP_MAX_ENTRIES = 100;                // toi da 100 file ben trong
+const UNZIP_MAX_EACH = 100 * 1024 * 1024;     // moi file giai nen toi da 100 MB
+const UNZIP_MAX_TOTAL = 200 * 1024 * 1024;    // tong giai nen toi da 200 MB
+const BACKUP_MAX_TOTAL = 200 * 1024 * 1024;   // sao luu toan bo toi da 200 MB
+const PART_SUFFIX_RE = /\.part\d{3}$/i;
+
+function collectStream(up, limit, cb) {
+  const chunks = [];
+  let total = 0, done = false;
+  const finish = (err, buf) => { if (!done) { done = true; cb(err, buf); } };
+  up.on('data', (c) => {
+    total += c.length;
+    if (total > limit) { up.destroy(); return finish(new Error('too_big')); }
+    chunks.push(c);
+  });
+  up.on('end', () => finish(null, Buffer.concat(chunks)));
+  up.on('error', (e) => finish(e));
+}
+function fetchBytes(name, limit, cb) {
+  fetchPart(name, (err, up) => {
+    if (err) return cb(err);
+    collectStream(up, limit, cb);
+  });
+}
+// Lay noi dung file logic (don hoac tach phan gop lai) vao bo nho, co gioi han.
+function fetchLogicalBytes(name, splitCfg, limit, cb) {
+  const entry = splitCfg[name];
+  if (!entry) return fetchBytes(name, limit, cb);
+  if (entry.size && entry.size > limit) return cb(new Error('too_big'));
+  const bufs = [];
+  let total = 0, i = 0;
+  (function next() {
+    if (i >= entry.parts.length) return cb(null, Buffer.concat(bufs));
+    fetchBytes(entry.parts[i++], limit - total, (err, buf) => {
+      if (err) return cb(err);
+      total += buf.length;
+      if (total > limit) return cb(new Error('too_big'));
+      bufs.push(buf);
+      next();
+    });
+  })();
+}
+function listRepoFiles(cb) {
+  ghApi('GET', '/repos/' + REPO + '/contents/files?ref=' + encodeURIComponent(BRANCH), null, (err, status, json) => {
+    if (err) return cb(err);
+    if (status === 404) return cb(null, []);
+    if (status !== 200 || !Array.isArray(json)) return cb(new Error('doc thu muc files loi ' + status));
+    cb(null, json.filter((it) => it.type === 'file').map((it) => ({ name: it.name, size: it.size || 0 })));
+  });
+}
+// Trang thai file hien tai: manifest tach phan, gia, asset release, file repo.
+function getAllFileState(cb) {
+  loadSplitCfg((splitErr, splitCfg) => {
+    if (splitErr) return cb(new Error('Không đọc được danh sách file tách phần, thử lại sau nha.'));
+    loadPaidCfg((paidErr, paidCfg) => {
+      if (paidErr) return cb(new Error('Không đọc được cấu hình giá file, thử lại sau nha.'));
+      listRepoFiles((repoErr, repoFiles) => {
+        if (repoErr) return cb(new Error('Không đọc được danh sách file, thử lại sau nha.'));
+        getRelease(false, (relErr, release) => {
+          if (relErr) return cb(new Error('Không đọc được kho file lớn, thử lại sau nha.'));
+          if (!release) return cb(null, { splitCfg, paidCfg, repoFiles, assets: [] });
+          listAssets(release, (err2, assets) => {
+            if (err2) return cb(new Error('Không đọc được danh sách file lớn, thử lại sau nha.'));
+            cb(null, { splitCfg, paidCfg, repoFiles, assets });
+          });
+        });
+      });
+    }, true);
+  }, true);
+}
+function logicalFileNames(state) {
+  const partNames = {};
+  Object.keys(state.splitCfg).forEach((k) => state.splitCfg[k].parts.forEach((pn) => { partNames[pn] = 1; }));
+  const names = {};
+  state.repoFiles.concat(state.assets).forEach((a) => {
+    if (!partNames[a.name] && !state.splitCfg[a.name]) names[a.name] = 1;
+  });
+  Object.keys(state.splitCfg).forEach((k) => { names[k] = 1; });
+  return names;
+}
+function isPartName(state, name) {
+  return Object.keys(state.splitCfg).some((k) => state.splitCfg[k].parts.includes(name));
+}
+function renameReleaseAsset(id, newName, cb) {
+  ghApi('PATCH', '/repos/' + REPO + '/releases/assets/' + id, { name: newName }, (err, status) => {
+    if (err || status < 200 || status >= 300) return cb(new Error('doi ten asset loi ' + status));
+    releaseCache = { at: 0, release: null };
+    cb(null);
+  });
+}
+// Doi ten file trong thu muc files/ cua kho bang Git tree (giu nguyen blob).
+function renameRepoFile(oldName, newName, cb) {
+  const refPath = '/repos/' + REPO + '/git/ref/heads/' + encodeURIComponent(BRANCH);
+  ghApi('GET', refPath, null, (err, status, json) => {
+    if (err || status !== 200 || !json || !json.object) return cb(new Error('doc nhanh loi ' + status));
+    const commitSha = json.object.sha;
+    ghApi('GET', '/repos/' + REPO + '/git/commits/' + commitSha, null, (err2, status2, commit) => {
+      if (err2 || status2 !== 200 || !commit || !commit.tree) return cb(new Error('doc commit loi ' + status2));
+      const treeSha = commit.tree.sha;
+      ghApi('GET', '/repos/' + REPO + '/git/trees/' + treeSha + '?recursive=1', null, (err3, status3, tree) => {
+        if (err3 || status3 !== 200 || !tree || !Array.isArray(tree.tree)) return cb(new Error('doc tree loi ' + status3));
+        const item = tree.tree.find((t) => t.path === 'files/' + oldName && t.type === 'blob');
+        if (!item) return cb(null, false);
+        ghApi('POST', '/repos/' + REPO + '/git/trees', {
+          base_tree: treeSha,
+          tree: [
+            { path: 'files/' + newName, mode: item.mode || '100644', type: 'blob', sha: item.sha },
+            { path: 'files/' + oldName, mode: item.mode || '100644', type: 'blob', sha: null }
+          ]
+        }, (err4, status4, newTree) => {
+          if (err4 || (status4 !== 200 && status4 !== 201) || !newTree) return cb(new Error('tao tree loi ' + status4));
+          ghApi('POST', '/repos/' + REPO + '/git/commits', {
+            message: 'Doi ten file ' + oldName + ' thanh ' + newName,
+            tree: newTree.sha, parents: [commitSha]
+          }, (err5, status5, newCommit) => {
+            if (err5 || (status5 !== 200 && status5 !== 201) || !newCommit) return cb(new Error('tao commit loi ' + status5));
+            ghApi('PATCH', '/repos/' + REPO + '/git/refs/heads/' + encodeURIComponent(BRANCH),
+              { sha: newCommit.sha }, (err6, status6) => {
+                if (err6 || status6 < 200 || status6 >= 300) return cb(new Error('cap nhat nhanh loi ' + status6));
+                cb(null, true);
+              });
+          });
+        });
+      });
+    });
+  });
+}
+// Chuyen quyen so huu file da mua sang ten moi (bang khoa may chu).
+// Nguoi da mua ca ten moi tu truoc (file cu trung ten da xoa) thi giu
+// mot quyen, khong trung khoa chinh.
+function renamePurchases(oldName, newName, cb) {
+  if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
+    return cb(new Error('Máy chủ chưa cấu hình khóa bí mật Supabase trên Railway nên chưa đổi tên được (cần giữ quyền người đã mua).'));
+  }
+  const base = SUPABASE_URL + '/rest/v1/file_purchases';
+  const getRows = (name, done) => apiJson('GET',
+    base + '?file_name=eq.' + encodeURIComponent(name) + '&select=user_id',
+    supabaseServiceHeaders(), null, (err, status, json) => {
+      if (err || status < 200 || status >= 300 || !Array.isArray(json)) {
+        return done(new Error('Không đọc được quyền mua file để chuyển tên, thử lại sau nha.'));
+      }
+      done(null, json.map((r) => r.user_id));
+    });
+  getRows(oldName, (err, oldUsers) => {
+    if (err) return cb(err);
+    if (!oldUsers.length) return cb(null, 0);
+    getRows(newName, (err2, newUsers) => {
+      if (err2) return cb(err2);
+      const conflict = oldUsers.filter((u) => newUsers.includes(u));
+      const doPatch = () => {
+        const h = supabaseServiceHeaders();
+        h['Prefer'] = 'return=representation';
+        apiJson('PATCH', base + '?file_name=eq.' + encodeURIComponent(oldName), h,
+          { file_name: newName }, (err3, status3, json3) => {
+            if (err3 || status3 < 200 || status3 >= 300) {
+              return cb(new Error('Chưa chuyển được quyền người đã mua sang tên mới, thử lại sau nha.'));
+            }
+            cb(null, oldUsers.length);
+          });
+      };
+      if (!conflict.length) return doPatch();
+      apiJson('DELETE', base + '?file_name=eq.' + encodeURIComponent(oldName) +
+        '&user_id=in.(' + conflict.join(',') + ')',
+        supabaseServiceHeaders(), null, (err4, status4) => {
+          if (err4 || status4 < 200 || status4 >= 300) {
+            return cb(new Error('Chưa chuyển được quyền người đã mua sang tên mới, thử lại sau nha.'));
+          }
+          doPatch();
+        });
+    });
+  });
+}
+
+// Chi admin: chinh sua tep - doi ten, chuyen Mien phi/Tra phi, sua gia.
+// Giu luot tai va quyen nguoi da mua; loi giua chung thi co gang hoan tac.
+function handleAdminEdit(req, res) {
+  readJsonBody(req, (j) => {
+    const name = String(j.name || '').trim();
+    const newName = String(j.newName || '').trim();
+    const paid = !!j.paid;
+    const price = parseInt(j.price, 10) || 0;
+    if (!validName(name) || !validName(newName)) {
+      return sendJson(res, 400, { error: 'Tên file không hợp lệ (không chứa / \\ .. và tối đa 255 ký tự).' }, true);
+    }
+    if (PART_SUFFIX_RE.test(newName)) {
+      return sendJson(res, 400, { error: 'Tên mới không được kết thúc bằng .part001 kiểu phần của file lớn nha.' }, true);
+    }
+    if (paid && (price < 1000 || price > 500000000)) {
+      return sendJson(res, 400, { error: 'Giá file trả phí từ 1.000đ đến 500.000.000đ nha.' }, true);
+    }
+    verifyAdmin(req, (authErr) => {
+      if (authErr) return sendJson(res, authErr.code, { error: authErr.msg }, true);
+      if (!TOKEN) return sendJson(res, 500, { error: 'Máy chủ chưa cấu hình GITHUB_TOKEN trên Railway nên chưa chỉnh sửa file được.' }, true);
+      const renaming = newName !== name;
+      if (renaming && (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY)) {
+        return sendJson(res, 500, { error: 'Máy chủ chưa cấu hình khóa bí mật Supabase trên Railway nên chưa đổi tên được (cần giữ quyền người đã mua).' }, true);
+      }
+      getAllFileState((stateErr, state) => {
+        if (stateErr) return sendJson(res, 502, { error: stateErr.message }, true);
+        if (isPartName(state, name)) {
+          return sendJson(res, 400, { error: 'Đây là một phần của file lớn, hãy chỉnh sửa file gốc nha.' }, true);
+        }
+        const logical = logicalFileNames(state);
+        if (!logical[name]) return sendJson(res, 404, { error: 'Không tìm thấy file này, tải lại danh sách rồi thử lại nha.' }, true);
+        if (renaming) {
+          const clash = logical[newName] || state.paidCfg[newName] ||
+            state.assets.some((a) => a.name === newName || a.name.indexOf(newName + '.part') === 0) ||
+            state.repoFiles.some((a) => a.name === newName);
+          if (clash) return sendJson(res, 409, { error: 'Đã có file trùng tên "' + newName + '", chọn tên khác nha.' }, true);
+        }
+        const entry = state.splitCfg[name] || null;
+        const oldPaid = state.paidCfg[name] || null;
+        const renamedAssets = []; // {id, from, to}
+        let repoRenamed = false, splitMoved = false, paidMoved = false, countsMoved = false;
+        const rollback = (done) => {
+          const steps = [];
+          if (countsMoved) steps.push((n) => renameDownloadCount(newName, name, () => n()));
+          if (paidMoved) steps.push((n) => updatePaidCfgMutator((cfg) => {
+            delete cfg[newName];
+            if (oldPaid) cfg[name] = { price: oldPaid.price };
+          }, () => n()));
+          if (splitMoved && entry) steps.push((n) => updateSplitCfg((cfg) => {
+            delete cfg[newName];
+            cfg[name] = { size: entry.size, parts: entry.parts.slice() };
+          }, () => n()));
+          if (repoRenamed) steps.push((n) => renameRepoFile(newName, name, () => n()));
+          renamedAssets.slice().reverse().forEach((r) => {
+            steps.push((n) => renameReleaseAsset(r.id, r.from, () => n()));
+          });
+          (function run(i) { if (i >= steps.length) return done(); steps[i](() => run(i + 1)); })(0);
+        };
+        const failWithRollback = (code, msg) => rollback(() =>
+          sendJson(res, code, { error: msg + ' Đã hoàn tác các bước trước, file giữ nguyên như cũ.' }, true));
+        // 1) Doi ten asset (file don hoac tung phan cua file tach phan)
+        const assetTargets = [];
+        if (renaming) {
+          if (entry) {
+            entry.parts.forEach((pn, idx) => {
+              const asset = state.assets.find((a) => a.name === pn);
+              if (asset) assetTargets.push({ id: asset.id, from: pn, to: partName(newName, idx + 1) });
+            });
+            if (assetTargets.length !== entry.parts.length) {
+              return sendJson(res, 502, { error: 'File tách phần đang thiếu phần trên máy chủ, chưa đổi tên được.' }, true);
+            }
+          } else {
+            const asset = state.assets.find((a) => a.name === name);
+            if (asset) assetTargets.push({ id: asset.id, from: name, to: newName });
+          }
+        }
+        let ai = 0;
+        (function renameNext() {
+          if (ai >= assetTargets.length) return renameRepo();
+          const t = assetTargets[ai++];
+          renameReleaseAsset(t.id, t.to, (err) => {
+            if (err) return failWithRollback(502, 'Chưa đổi tên được file trên máy chủ.');
+            renamedAssets.push(t);
+            renameNext();
+          });
+        })();
+        function renameRepo() {
+          if (!renaming || !state.repoFiles.some((a) => a.name === name)) return moveSplit();
+          renameRepoFile(name, newName, (err, did) => {
+            if (err) return failWithRollback(502, 'Chưa đổi tên được bản file trong kho.');
+            repoRenamed = !!did;
+            moveSplit();
+          });
+        }
+        function moveSplit() {
+          if (!renaming || !entry) return movePaid();
+          updateSplitCfg((cfg) => {
+            delete cfg[name];
+            cfg[newName] = {
+              size: entry.size,
+              parts: entry.parts.map((pn, idx) => partName(newName, idx + 1))
+            };
+          }, (err) => {
+            if (err) return failWithRollback(502, 'Chưa ghi được danh sách gộp file theo tên mới.');
+            splitMoved = true;
+            movePaid();
+          });
+        }
+        function movePaid() {
+          updatePaidCfgMutator((cfg) => {
+            if (renaming) delete cfg[name];
+            if (paid) cfg[newName] = { price }; else delete cfg[newName];
+          }, (err) => {
+            if (err) return failWithRollback(502, 'Chưa lưu được mục/giá mới của file.');
+            paidMoved = true;
+            moveCounts();
+          });
+        }
+        function moveCounts() {
+          if (!renaming) return movePurchases();
+          renameDownloadCount(name, newName, (err) => {
+            if (err) return failWithRollback(502, 'Chưa chuyển được lượt tải sang tên mới.');
+            countsMoved = true;
+            movePurchases();
+          });
+        }
+        function movePurchases() {
+          if (!renaming) {
+            return sendJson(res, 200, { ok: true, name, newName, paid, price: paid ? price : 0 }, true);
+          }
+          renamePurchases(name, newName, (err, moved) => {
+            if (err) return failWithRollback(502, err.message);
+            sendJson(res, 200, {
+              ok: true, name, newName, paid, price: paid ? price : 0, buyersMoved: moved || 0
+            }, true);
+          });
+        }
+      });
+    });
+  });
+}
+
+// ===== Zip: doc (giai nen) va ghi (sao luu), khong thu vien ngoai =====
+const CRC_TABLE = (() => {
+  const t = new Int32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+    t[n] = c;
+  }
+  return t;
+})();
+function crc32(buf) {
+  let c = 0xFFFFFFFF;
+  for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xFF] ^ (c >>> 8);
+  return (c ^ 0xFFFFFFFF) >>> 0;
+}
+function parseZip(buf) {
+  // Tim End Of Central Directory o cuoi file.
+  let eocd = -1;
+  const minPos = Math.max(0, buf.length - 65557);
+  for (let i = buf.length - 22; i >= minPos; i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50 &&
+        i + 22 + buf.readUInt16LE(i + 20) === buf.length) { eocd = i; break; }
+  }
+  if (eocd < 0) throw new Error('File này không phải zip hợp lệ.');
+  let total = buf.readUInt16LE(eocd + 10);
+  let cdSize = buf.readUInt32LE(eocd + 12);
+  let cdOffset = buf.readUInt32LE(eocd + 16);
+  if (total === 0xFFFF || cdSize === 0xFFFFFFFF || cdOffset === 0xFFFFFFFF) {
+    // Zip64: locator ngay truoc EOCD, record chua so lieu that.
+    const loc = eocd - 20;
+    if (loc < 0 || buf.readUInt32LE(loc) !== 0x07064b50) throw new Error('File zip64 này chưa đọc được.');
+    const rec = Number(buf.readBigUInt64LE(loc + 8));
+    if (rec + 56 > buf.length || buf.readUInt32LE(rec) !== 0x06064b50) throw new Error('File zip64 này chưa đọc được.');
+    total = Number(buf.readBigUInt64LE(rec + 32));
+    cdSize = Number(buf.readBigUInt64LE(rec + 40));
+    cdOffset = Number(buf.readBigUInt64LE(rec + 48));
+  }
+  if (total > 10000 || cdOffset + cdSize > buf.length) throw new Error('File zip này không hợp lệ.');
+  const entries = [];
+  let p = cdOffset;
+  for (let i = 0; i < total; i++) {
+    if (p + 46 > buf.length || buf.readUInt32LE(p) !== 0x02014b50) throw new Error('File zip này bị hỏng ở mục lục.');
+    const flags = buf.readUInt16LE(p + 8);
+    const method = buf.readUInt16LE(p + 10);
+    const crc = buf.readUInt32LE(p + 16);
+    let compSize = buf.readUInt32LE(p + 20);
+    let size = buf.readUInt32LE(p + 24);
+    const nameLen = buf.readUInt16LE(p + 28);
+    const extraLen = buf.readUInt16LE(p + 30);
+    const commentLen = buf.readUInt16LE(p + 32);
+    let localOffset = buf.readUInt32LE(p + 42);
+    const name = buf.toString('utf8', p + 46, p + 46 + nameLen);
+    // Zip64 extra field: gia tri that theo thu tu size, compSize, offset.
+    let ep = p + 46 + nameLen;
+    const extraEnd = ep + extraLen;
+    while (ep + 4 <= extraEnd) {
+      const tag = buf.readUInt16LE(ep), len = buf.readUInt16LE(ep + 2);
+      if (tag === 0x0001) {
+        let q = ep + 4;
+        if (size === 0xFFFFFFFF) { size = Number(buf.readBigUInt64LE(q)); q += 8; }
+        if (compSize === 0xFFFFFFFF) { compSize = Number(buf.readBigUInt64LE(q)); q += 8; }
+        if (localOffset === 0xFFFFFFFF) { localOffset = Number(buf.readBigUInt64LE(q)); q += 8; }
+      }
+      ep += 4 + len;
+    }
+    entries.push({ name, flags, method, crc, compSize, size, localOffset });
+    p += 46 + nameLen + extraLen + commentLen;
+  }
+  return entries;
+}
+function extractZipEntry(buf, e) {
+  if (e.flags & 1) throw new Error('có mật khẩu');
+  const p = e.localOffset;
+  if (p + 30 > buf.length || buf.readUInt32LE(p) !== 0x04034b50) throw new Error('bị hỏng');
+  const nameLen = buf.readUInt16LE(p + 26);
+  const extraLen = buf.readUInt16LE(p + 28);
+  const start = p + 30 + nameLen + extraLen;
+  const comp = buf.slice(start, start + e.compSize);
+  if (comp.length !== e.compSize) throw new Error('bị thiếu dữ liệu');
+  let out;
+  if (e.method === 0) out = Buffer.from(comp);
+  else if (e.method === 8) out = zlib.inflateRawSync(comp, { maxOutputLength: UNZIP_MAX_EACH + 1 });
+  else throw new Error('kiểu nén chưa hỗ trợ');
+  if (out.length !== e.size) throw new Error('dung lượng không khớp');
+  if (crc32(out) !== e.crc) throw new Error('kiểm tra CRC không khớp');
+  return out;
+}
+function makeZip(entries) {
+  const now = new Date();
+  const dosTime = ((now.getHours() & 31) << 11) | ((now.getMinutes() & 63) << 5) | ((now.getSeconds() >> 1) & 31);
+  const dosDate = (((Math.max(1980, now.getFullYear()) - 1980) & 127) << 9) |
+    (((now.getMonth() + 1) & 15) << 5) | (now.getDate() & 31);
+  const locals = [], centrals = [];
+  let offset = 0;
+  entries.forEach((e) => {
+    const nameBuf = Buffer.from(e.name, 'utf8');
+    const crc = crc32(e.data);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0x800, 6); // ten file UTF-8
+    local.writeUInt16LE(0, 8);     // store, khong nen (file da nen san)
+    local.writeUInt16LE(dosTime, 10);
+    local.writeUInt16LE(dosDate, 12);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(e.data.length, 18);
+    local.writeUInt32LE(e.data.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    locals.push(local, nameBuf, e.data);
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0x800, 8);
+    central.writeUInt16LE(0, 10);
+    central.writeUInt16LE(dosTime, 12);
+    central.writeUInt16LE(dosDate, 14);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(e.data.length, 20);
+    central.writeUInt32LE(e.data.length, 24);
+    central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt32LE(offset, 42);
+    centrals.push(central, nameBuf);
+    offset += 30 + nameBuf.length + e.data.length;
+  });
+  const cdSize = centrals.reduce((n, b) => n + b.length, 0);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(cdSize, 12);
+  eocd.writeUInt32LE(offset, 16);
+  return Buffer.concat(locals.concat(centrals, [eocd]));
+}
+function uploadAssetBuffer(name, data, cb) {
+  getRelease(true, (err, release) => {
+    if (err || !release || !release.upload_url) return cb(new Error('Không chuẩn bị được chỗ chứa file.'));
+    const uploadBase = String(release.upload_url).replace(/\{\?name,label\}$/, '');
+    let u;
+    try { u = new URL(uploadBase + '?name=' + encodeURIComponent(name)); } catch (e) { return cb(new Error('Địa chỉ tải lên không hợp lệ.')); }
+    const headers = ghHeaders(false);
+    headers['Content-Type'] = 'application/octet-stream';
+    headers['Content-Length'] = data.length;
+    const up = transport(u).request(u, { method: 'POST', headers }, (upRes) => {
+      upRes.resume();
+      upRes.on('end', () => {
+        if (upRes.statusCode !== 201) return cb(new Error('Máy chủ chứa file từ chối "' + name + '" (lỗi ' + upRes.statusCode + ').'));
+        releaseCache = { at: 0, release: null };
+        cb(null);
+      });
+    });
+    up.on('error', () => cb(new Error('Mất kết nối khi đăng file "' + name + '".')));
+    up.end(data);
+  });
+}
+
+// Chi admin: giai nen file .zip, dang tung file ben trong thanh file rieng
+// cung muc (mien phi/tra phi cung gia) voi file zip goc. Chi lay ten file
+// cuoi (bo thu muc) chong zip slip; trung ten thi bo qua, khong ghi de.
+function handleAdminUnzip(req, res) {
+  readJsonBody(req, (j) => {
+    const name = String(j.name || '').trim();
+    if (!validName(name) || !/\.zip$/i.test(name)) {
+      return sendJson(res, 400, { error: 'Chỉ giải nén được file .zip nha.' }, true);
+    }
+    verifyAdmin(req, (authErr) => {
+      if (authErr) return sendJson(res, authErr.code, { error: authErr.msg }, true);
+      if (!TOKEN) return sendJson(res, 500, { error: 'Máy chủ chưa cấu hình GITHUB_TOKEN trên Railway nên chưa giải nén được.' }, true);
+      getAllFileState((stateErr, state) => {
+        if (stateErr) return sendJson(res, 502, { error: stateErr.message }, true);
+        if (isPartName(state, name)) return sendJson(res, 400, { error: 'Đây là một phần của file lớn, hãy giải nén file gốc nha.' }, true);
+        const logical = logicalFileNames(state);
+        if (!logical[name]) return sendJson(res, 404, { error: 'Không tìm thấy file zip này, tải lại danh sách rồi thử lại nha.' }, true);
+        const entry = state.splitCfg[name];
+        const asset = state.assets.find((a) => a.name === name);
+        const repoFile = state.repoFiles.find((a) => a.name === name);
+        const zipSize = entry ? entry.size : (asset ? asset.size : (repoFile ? repoFile.size : 0));
+        if (zipSize > UNZIP_MAX_ZIP) {
+          return sendJson(res, 413, { error: 'File zip nặng quá để giải nén trên máy chủ (tối đa 100 MB). Tải về máy giải nén rồi tải từng file lên nha.' }, true);
+        }
+        fetchLogicalBytes(name, state.splitCfg, UNZIP_MAX_ZIP, (fetchErr, buf) => {
+          if (fetchErr) {
+            return sendJson(res, fetchErr.message === 'too_big' ? 413 : 502, {
+              error: fetchErr.message === 'too_big'
+                ? 'File zip nặng quá để giải nén trên máy chủ (tối đa 100 MB).'
+                : 'Không lấy được file zip từ máy chủ chứa, thử lại sau nha.'
+            }, true);
+          }
+          let entries;
+          try { entries = parseZip(buf); } catch (e) {
+            return sendJson(res, 400, { error: e.message }, true);
+          }
+          const files = entries.filter((e) => !e.name.endsWith('/') && !e.name.endsWith('\\'));
+          if (!files.length) return sendJson(res, 400, { error: 'File zip này không có file nào bên trong.' }, true);
+          if (files.length > UNZIP_MAX_ENTRIES) {
+            return sendJson(res, 413, { error: 'File zip có ' + files.length + ' file, tối đa giải nén 100 file một lần nha.' }, true);
+          }
+          const totalSize = files.reduce((n, e) => n + (e.size || 0), 0);
+          if (totalSize > UNZIP_MAX_TOTAL) {
+            return sendJson(res, 413, { error: 'Giải nén ra nặng quá (tối đa tổng 200 MB). Tải về máy giải nén rồi tải từng file lên nha.' }, true);
+          }
+          const sourcePaid = state.paidCfg[name] || null;
+          const taken = {};
+          Object.keys(logical).forEach((k) => { taken[k] = 1; });
+          state.assets.forEach((a) => { taken[a.name] = 1; });
+          state.repoFiles.forEach((a) => { taken[a.name] = 1; });
+          Object.keys(state.paidCfg).forEach((k) => { taken[k] = 1; });
+          const extracted = [], skipped = [];
+          let i = 0;
+          (function next() {
+            if (i >= files.length) return finish();
+            const e = files[i++];
+            // Chong zip slip: chi lay ten cuoi, bo moi thu muc ../ tuyet doi.
+            const base = e.name.replace(/\\/g, '/').split('/').filter(Boolean).pop() || '';
+            const skip = (reason) => { skipped.push({ name: base || e.name, reason }); next(); };
+            if (e.name.indexOf('__MACOSX/') === 0 || base === '.DS_Store') return skip('file rác của hệ thống');
+            if (!validName(base) || PART_SUFFIX_RE.test(base)) return skip('tên file không hợp lệ');
+            if (taken[base]) return skip('đã có file trùng tên trên web');
+            if (e.size > UNZIP_MAX_EACH) return skip('nặng quá 100 MB');
+            let data;
+            try { data = extractZipEntry(buf, e); } catch (ex) { return skip('không giải nén được: ' + ex.message); }
+            taken[base] = 1;
+            uploadAssetBuffer(base, data, (upErr) => {
+              if (upErr) { skipped.push({ name: base, reason: upErr.message }); return next(); }
+              extracted.push(base);
+              next();
+            });
+          })();
+          function finish() {
+            const respond = (warning) => sendJson(res, 200, {
+              ok: true, name, extracted, skipped,
+              paid: !!sourcePaid, price: sourcePaid ? sourcePaid.price : 0,
+              warning: warning || undefined
+            }, true);
+            if (!sourcePaid || !extracted.length) return respond();
+            updatePaidCfgMutator((cfg) => {
+              extracted.forEach((n) => { cfg[n] = { price: sourcePaid.price }; });
+            }, (err) => respond(err
+              ? 'Đã giải nén nhưng chưa lưu được giá cho các file mới, vào Chỉnh sửa từng file đặt lại giá nha.'
+              : ''));
+          }
+        });
+      });
+    });
+  });
+}
+
+// Chi admin: sao luu. mode=config: zip nhe gom danh sach + cau hinh gia/
+// tach phan/luot tai. mode=full: kem ca noi dung file (toi da tong 200 MB,
+// ton bang thong theo dung luong). Tra thang file zip ve trinh duyet.
+function handleAdminBackup(req, res) {
+  readJsonBody(req, (j) => {
+    const mode = j.mode === 'full' ? 'full' : 'config';
+    verifyAdmin(req, (authErr) => {
+      if (authErr) return sendJson(res, authErr.code, { error: authErr.msg }, true);
+      if (!TOKEN) return sendJson(res, 500, { error: 'Máy chủ chưa cấu hình GITHUB_TOKEN trên Railway nên chưa sao lưu được.' }, true);
+      getAllFileState((stateErr, state) => {
+        if (stateErr) return sendJson(res, 502, { error: stateErr.message }, true);
+        loadCounts((countErr, countsCfg) => {
+          if (countErr) return sendJson(res, 502, { error: 'Không đọc được lượt tải để sao lưu, thử lại sau nha.' }, true);
+          const logical = logicalFileNames(state);
+          const fileInfos = Object.keys(logical).sort().map((n) => {
+            const entry = state.splitCfg[n];
+            const asset = state.assets.find((a) => a.name === n);
+            const repoFile = state.repoFiles.find((a) => a.name === n);
+            return {
+              name: n,
+              size: entry ? entry.size : (asset ? asset.size : (repoFile ? repoFile.size : 0)),
+              source: entry ? 'split' : (asset ? 'release' : 'repo'),
+              parts: entry ? entry.parts.slice() : undefined,
+              paid: state.paidCfg[n] ? { price: state.paidCfg[n].price } : null,
+              downloads: countsCfg[n] || 0
+            };
+          });
+          const totalSize = fileInfos.reduce((n, f) => n + (f.size || 0), 0);
+          if (mode === 'full' && totalSize > BACKUP_MAX_TOTAL) {
+            return sendJson(res, 413, {
+              error: 'Tổng file nặng ' + Math.round(totalSize / 1048576) + ' MB, sao lưu toàn bộ tối đa 200 MB thôi nha. Dùng Sao lưu cấu hình, hoặc tải từng file lớn về riêng.'
+            }, true);
+          }
+          const manifest = {
+            generated_at: new Date().toISOString(),
+            mode,
+            note: mode === 'full'
+              ? 'Ban sao luu toan bo: file nam trong thu muc files/, cau hinh o cac file json. Quyen nguoi da mua nam phia Supabase, khong nam trong ban sao luu nay.'
+              : 'Ban sao luu cau hinh + danh sach file (khong kem noi dung file). Quyen nguoi da mua nam phia Supabase.',
+            total_files: fileInfos.length,
+            total_size: totalSize,
+            files: fileInfos
+          };
+          const entries = [
+            { name: 'manifest.json', data: Buffer.from(JSON.stringify(manifest, null, 2), 'utf8') },
+            { name: 'paid-files.json', data: Buffer.from(JSON.stringify({ files: state.paidCfg }, null, 2), 'utf8') },
+            { name: 'split-files.json', data: Buffer.from(JSON.stringify({ files: state.splitCfg }, null, 2), 'utf8') },
+            { name: 'download-counts.json', data: Buffer.from(JSON.stringify({ files: countsCfg }, null, 2), 'utf8') }
+          ];
+          const sendZip = () => {
+            const zip = makeZip(entries);
+            const d = new Date();
+            const stamp = d.getFullYear() + String(d.getMonth() + 1).padStart(2, '0') +
+              String(d.getDate()).padStart(2, '0') + '-' + String(d.getHours()).padStart(2, '0') +
+              String(d.getMinutes()).padStart(2, '0');
+            const filename = (mode === 'full' ? 'sao-luu-toan-bo-' : 'sao-luu-cau-hinh-') + stamp + '.zip';
+            res.writeHead(200, Object.assign(corsHeaders(), {
+              'Content-Type': 'application/zip',
+              'Content-Length': zip.length,
+              'Content-Disposition': "attachment; filename*=UTF-8''" + encodeURIComponent(filename),
+              'Cache-Control': 'no-store'
+            }));
+            res.end(zip);
+          };
+          if (mode !== 'full') return sendZip();
+          let i = 0, fetched = 0;
+          (function next() {
+            if (i >= fileInfos.length) return sendZip();
+            const info = fileInfos[i++];
+            fetchLogicalBytes(info.name, state.splitCfg, BACKUP_MAX_TOTAL - fetched, (err, buf) => {
+              if (err) {
+                return sendJson(res, 502, { error: 'Không lấy được file "' + info.name + '" để sao lưu, thử lại sau nha.' }, true);
+              }
+              fetched += buf.length;
+              entries.push({ name: 'files/' + info.name, data: buf });
+              next();
+            });
+          })();
+        }, true);
+      });
+    });
+  });
+}
+
 // ===== Mua file tra phi bang so du: mua mot lan, so huu vinh vien =====
 // Gia doc tu cau hinh phia may chu (paid-files.json), trinh duyet chi gui
 // ten file + phien dang nhap. Tru tien + ghi quyen so huu nam trong ham
@@ -1225,7 +1892,9 @@ const server = http.createServer((req, res) => {
     return handleList(req, res);
   }
   if ((u.pathname === '/purchase' || u.pathname === '/my-purchases' ||
-       u.pathname === '/admin/paid-config' || u.pathname === '/admin/delete-file') && req.method === 'OPTIONS') {
+       u.pathname === '/admin/paid-config' || u.pathname === '/admin/delete-file' ||
+       u.pathname === '/admin/edit-file' || u.pathname === '/admin/unzip' ||
+       u.pathname === '/admin/backup') && req.method === 'OPTIONS') {
     res.writeHead(204, corsHeaders());
     return res.end();
   }
@@ -1240,6 +1909,15 @@ const server = http.createServer((req, res) => {
   }
   if (u.pathname === '/admin/delete-file' && req.method === 'POST') {
     return handleAdminDelete(req, res);
+  }
+  if (u.pathname === '/admin/edit-file' && req.method === 'POST') {
+    return handleAdminEdit(req, res);
+  }
+  if (u.pathname === '/admin/unzip' && req.method === 'POST') {
+    return handleAdminUnzip(req, res);
+  }
+  if (u.pathname === '/admin/backup' && req.method === 'POST') {
+    return handleAdminBackup(req, res);
   }
   if (u.pathname === '/upload' && req.method === 'OPTIONS') {
     res.writeHead(204, corsHeaders());
