@@ -25,6 +25,8 @@ const SEPAY_BANK_ACCOUNT = String(process.env.SEPAY_BANK_ACCOUNT || '').replace(
 // Tai khoan ao VA chinh thuc cua SePay (nhan tien nap tren web). De trong
 // bien SEPAY_VA_ACCOUNT thi dung so VA hien tai; doi VA thi dat bien moi.
 const SEPAY_VA_ACCOUNT = String(process.env.SEPAY_VA_ACCOUNT || 'VQRQAOSDG1411').replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+// Email OWNER/Chu web co dinh. Admin duoc cap nam trong bang admin_users
+// phia Supabase va duoc kiem tra tung lan bang khoa bi mat phia may chu.
 const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'buimanhtien201209@gmail.com').trim().toLowerCase();
 const API_BASE = (process.env.GITHUB_API_URL || 'https://api.github.com').replace(/\/+$/, '');
 const RAW_BASE = (process.env.GITHUB_RAW_URL || 'https://raw.githubusercontent.com').replace(/\/+$/, '');
@@ -605,11 +607,15 @@ function handleDownload(req, res, name, accessToken) {
       if (!paid || !(paid.price > 0)) return serve();
       verifyUserToken(accessToken, (authErr, user) => {
         if (authErr) return sendText(res, authErr.code, authErr.msg);
-        if (isAdminUser(user)) return serve();
-        checkFilePurchase(user.id, name, (chkErr, owned) => {
-          if (chkErr) return sendText(res, 502, 'Chua kiem tra duoc quyen tai file, thu lai sau nha.');
-          if (!owned) return sendText(res, 403, 'Ban chua mua file nay. Vao web bam Mua bang so du, mua mot lan la tai lai vinh vien nha.');
-          serve();
+        checkAdminUser(user, (adminErr, isAdmin) => {
+          if (!adminErr && isAdmin) return serve();
+          // Khong xac minh duoc admin thi khong cap quyen admin; nguoi da
+          // mua that van tai duoc theo quyen so huu cua chinh minh.
+          checkFilePurchase(user.id, name, (chkErr, owned) => {
+            if (chkErr) return sendText(res, 502, 'Chua kiem tra duoc quyen tai file, thu lai sau nha.');
+            if (!owned) return sendText(res, 403, 'Ban chua mua file nay. Vao web bam Mua bang so du, mua mot lan la tai lai vinh vien nha.');
+            serve();
+          });
         });
       });
     }, true);
@@ -639,15 +645,39 @@ function verifyUser(req, cb) {
   const m = /^Bearer\s+(.+)$/i.exec(auth);
   verifyUserToken(m ? m[1] : '', cb);
 }
-function isAdminUser(user) {
+function isOwnerUser(user) {
   return !!(user && user.email && String(user.email).trim().toLowerCase() === ADMIN_EMAIL);
 }
-// Xac thuc admin: dang nhap + email dung ADMIN_EMAIL.
+// Kiem tra admin that phia may chu: OWNER theo email da xac thuc, hoac
+// admin duoc cap trong admin_users. Owner van qua khi SQL quan ly admin
+// chua chay. Loi mang/SQL chua co/khong co khoa may chu thi bao loi va
+// KHONG cap quyen cho tai khoan khac.
+function checkAdminUser(user, cb) {
+  if (isOwnerUser(user)) return cb(null, true);
+  if (!user || !user.id) return cb(null, false);
+  if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
+    return cb(new Error('may chu chua cau hinh khoa bi mat Supabase'));
+  }
+  apiJson('POST', SUPABASE_URL + '/rest/v1/rpc/is_admin_user_id',
+    supabaseServiceHeaders(), { p_user_id: user.id }, (err, status, json) => {
+      if (err) return cb(err);
+      if (status < 200 || status >= 300 || typeof json !== 'boolean') {
+        return cb(new Error('Supabase tu choi kiem tra admin (loi ' + status + ')'));
+      }
+      cb(null, json);
+    });
+}
+// Xac thuc admin: dang nhap + owner/admin duoc cap.
 function verifyAdmin(req, cb) {
   verifyUser(req, (err, user) => {
     if (err) return cb(err);
-    if (!isAdminUser(user)) return cb({ code: 403, msg: 'Chỉ tài khoản admin mới làm được việc này nha.' });
-    cb(null);
+    checkAdminUser(user, (adminErr, isAdmin) => {
+      if (adminErr) {
+        return cb({ code: 502, msg: 'Chưa kiểm tra được quyền admin, thử lại sau nha.' });
+      }
+      if (!isAdmin) return cb({ code: 403, msg: 'Chỉ tài khoản admin mới làm được việc này nha.' });
+      cb(null);
+    });
   });
 }
 
@@ -1704,27 +1734,32 @@ function handlePurchase(req, res) {
         if (!paid || !(paid.price > 0)) {
           return sendJson(res, 400, { error: 'File này không phải file trả phí, cứ tải xuống miễn phí nha.' }, true);
         }
-        if (isAdminUser(user)) {
-          return sendJson(res, 200, { ok: true, status: 'admin', name, price: paid.price }, true);
-        }
-        supabaseRpc('purchase_paid_file',
-          { p_user_id: user.id, p_file_name: name, p_price: paid.price }, (rpcErr, row) => {
-            if (rpcErr || !row || !row.status) {
-              console.error('Mua file chua duoc ' + name + ': ' + (rpcErr && rpcErr.message));
-              return sendJson(res, 502, { error: 'Chưa mua được file, thử lại sau nha. Nếu số dư đã bị trừ thì bấm mua lại sẽ không trừ thêm.' }, true);
-            }
-            if (row.status === 'insufficient_balance') {
-              return sendJson(res, 402, {
-                error: 'Số dư không đủ để mua file này. Nạp thêm tiền rồi mua lại nha.',
-                status: row.status, balance: Number(row.balance) || 0, price: paid.price
+        checkAdminUser(user, (adminErr, isAdmin) => {
+          if (adminErr) {
+            return sendJson(res, 502, { error: 'Chưa kiểm tra được quyền admin nên chưa mua file, thử lại sau nha.' }, true);
+          }
+          if (isAdmin) {
+            return sendJson(res, 200, { ok: true, status: 'admin', name, price: paid.price }, true);
+          }
+          supabaseRpc('purchase_paid_file',
+            { p_user_id: user.id, p_file_name: name, p_price: paid.price }, (rpcErr, row) => {
+              if (rpcErr || !row || !row.status) {
+                console.error('Mua file chua duoc ' + name + ': ' + (rpcErr && rpcErr.message));
+                return sendJson(res, 502, { error: 'Chưa mua được file, thử lại sau nha. Nếu số dư đã bị trừ thì bấm mua lại sẽ không trừ thêm.' }, true);
+              }
+              if (row.status === 'insufficient_balance') {
+                return sendJson(res, 402, {
+                  error: 'Số dư không đủ để mua file này. Nạp thêm tiền rồi mua lại nha.',
+                  status: row.status, balance: Number(row.balance) || 0, price: paid.price
+                }, true);
+              }
+              sendJson(res, 200, {
+                ok: true, status: row.status, name,
+                price: Number(row.price_paid) || paid.price,
+                balance: Number(row.balance) || 0
               }, true);
-            }
-            sendJson(res, 200, {
-              ok: true, status: row.status, name,
-              price: Number(row.price_paid) || paid.price,
-              balance: Number(row.balance) || 0
-            }, true);
-          });
+            });
+        });
       }, true);
     });
   });
@@ -1734,21 +1769,26 @@ function handlePurchase(req, res) {
 function handleMyPurchases(req, res) {
   verifyUser(req, (authErr, user) => {
     if (authErr) return sendJson(res, authErr.code, { error: authErr.msg }, true);
-    if (isAdminUser(user)) return sendJson(res, 200, { admin: true, purchases: [] }, true);
-    if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
-      return sendJson(res, 500, { error: 'Máy chủ chưa cấu hình khóa bí mật Supabase trên Railway.' }, true);
-    }
-    apiJson('GET', SUPABASE_URL + '/rest/v1/file_purchases?user_id=eq.' +
-      encodeURIComponent(user.id) + '&select=file_name,price_paid,purchased_at',
-      supabaseServiceHeaders(), null, (err, status, json) => {
-        if (err || status < 200 || status >= 300 || !Array.isArray(json)) {
-          return sendJson(res, 502, { error: 'Chưa tải được danh sách file đã mua, thử lại sau nha.' }, true);
-        }
-        sendJson(res, 200, {
-          admin: false,
-          purchases: json.map((r) => ({ name: r.file_name, price: Number(r.price_paid) || 0 }))
-        }, true);
-      });
+    checkAdminUser(user, (adminErr, isAdmin) => {
+      if (adminErr) {
+        return sendJson(res, 502, { error: 'Chưa kiểm tra được quyền admin, thử lại sau nha.' }, true);
+      }
+      if (isAdmin) return sendJson(res, 200, { admin: true, purchases: [] }, true);
+      if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
+        return sendJson(res, 500, { error: 'Máy chủ chưa cấu hình khóa bí mật Supabase trên Railway.' }, true);
+      }
+      apiJson('GET', SUPABASE_URL + '/rest/v1/file_purchases?user_id=eq.' +
+        encodeURIComponent(user.id) + '&select=file_name,price_paid,purchased_at',
+        supabaseServiceHeaders(), null, (err, status, json) => {
+          if (err || status < 200 || status >= 300 || !Array.isArray(json)) {
+            return sendJson(res, 502, { error: 'Chưa tải được danh sách file đã mua, thử lại sau nha.' }, true);
+          }
+          sendJson(res, 200, {
+            admin: false,
+            purchases: json.map((r) => ({ name: r.file_name, price: Number(r.price_paid) || 0 }))
+          }, true);
+        });
+    });
   });
 }
 
