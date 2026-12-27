@@ -41,6 +41,121 @@ let splitCache = { at: 0, cfg: null };
 let countsCache = { at: 0, cfg: null };
 let countsQueue = Promise.resolve(); // xep hang ghi luot tai, tranh ghi de nhau
 
+// ===== Chong spam/DDoS tang ung dung =====
+// Gioi han theo dia chi mang cho tung nhom duong. Dia chi goc khong luu:
+// chi giu ma bam HMAC voi muoi ngau nhien trong bo nho, bucket tu het han.
+// Webhook SePay duoc mien hoan toan khoi gioi han nay (van kiem khoa bi mat).
+const RATE_SALT = crypto.randomBytes(32);
+const rateBuckets = new Map();       // "nhom:hash" -> {start, count}
+const concurrentByIp = new Map();    // "nhom:hash" -> so ket noi dang chay
+let concurrentDownloads = 0;
+let concurrentUploads = 0;
+const RATE_RULES = {
+  global:   { limit: 600, windowMs: 60 * 1000 },
+  health:   { limit: 180, windowMs: 60 * 1000 },
+  list:     { limit: 90,  windowMs: 60 * 1000 },
+  download: { limit: 60,  windowMs: 10 * 60 * 1000 }, // dem luc BAT DAU tai
+  purchase: { limit: 30,  windowMs: 10 * 60 * 1000 },
+  authread: { limit: 90,  windowMs: 60 * 1000 },      // my-purchases/kiem quyen
+  admin:    { limit: 90,  windowMs: 10 * 60 * 1000 },
+  upload:   { limit: 60,  windowMs: 10 * 60 * 1000 }, // dem luc bat dau, ke ca tung phan
+  options:  { limit: 300, windowMs: 60 * 1000 },
+  unknown:  { limit: 60,  windowMs: 60 * 1000 }       // quet duong la/sai phuong thuc
+};
+const MAX_CONCURRENT_DOWNLOAD_PER_IP = 4;
+const MAX_CONCURRENT_DOWNLOAD_TOTAL = 60;
+const MAX_CONCURRENT_UPLOAD_PER_IP = 2;
+const MAX_CONCURRENT_UPLOAD_TOTAL = 10;
+
+function clientIpHash(req) {
+  const h = req.headers || {};
+  let ip = '';
+  if (h['cf-connecting-ip']) ip = String(h['cf-connecting-ip']);
+  else if (h['x-real-ip']) ip = String(h['x-real-ip']);
+  else if (h['x-forwarded-for']) ip = String(h['x-forwarded-for']).split(',')[0];
+  else ip = (req.socket && req.socket.remoteAddress) || '';
+  ip = ip.trim().toLowerCase().replace(/^::ffff:/, '').slice(0, 64) || 'unknown';
+  return crypto.createHmac('sha256', RATE_SALT).update(ip).digest('hex').slice(0, 24);
+}
+
+// Tra ve 0 neu duoc qua, hoac so giay phai cho neu vuot gioi han.
+function rateCheck(group, ipHash) {
+  const rule = RATE_RULES[group];
+  if (!rule) return 0;
+  const now = Date.now();
+  const key = group + ':' + ipHash;
+  let b = rateBuckets.get(key);
+  if (!b || now - b.start >= rule.windowMs) {
+    if (!b && rateBuckets.size >= 100000) {
+      // Tran bo nho: don bucket het han; van day thi cho qua dia chi moi
+      // thay vi chan nham nguoi dung that (bucket cu van bi gioi han).
+      for (const [k, v] of rateBuckets) {
+        const r = RATE_RULES[k.split(':')[0]];
+        if (!r || now - v.start >= r.windowMs) rateBuckets.delete(k);
+      }
+      if (rateBuckets.size >= 100000) return 0;
+    }
+    b = { start: now, count: 0 };
+    rateBuckets.set(key, b);
+  }
+  b.count++;
+  if (b.count > rule.limit) {
+    return Math.max(1, Math.ceil((b.start + rule.windowMs - now) / 1000));
+  }
+  return 0;
+}
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, v] of rateBuckets) {
+    const r = RATE_RULES[k.split(':')[0]];
+    if (!r || now - v.start >= r.windowMs) rateBuckets.delete(k);
+  }
+}, 60 * 1000).unref();
+
+function acquireConcurrent(group, ipHash, perIpMax, totalNow, totalMax) {
+  if (totalNow >= totalMax) return false;
+  const key = group + ':' + ipHash;
+  const cur = concurrentByIp.get(key) || 0;
+  if (cur >= perIpMax) return false;
+  concurrentByIp.set(key, cur + 1);
+  return true;
+}
+function releaseConcurrent(group, ipHash) {
+  const key = group + ':' + ipHash;
+  const cur = (concurrentByIp.get(key) || 0) - 1;
+  if (cur <= 0) concurrentByIp.delete(key); else concurrentByIp.set(key, cur);
+}
+
+function send429(req, res, retrySec, pathname) {
+  const msg = 'Bạn thao tác quá nhanh, chờ khoảng ' + retrySec + ' giây rồi thử lại nha.';
+  req.resume();
+  if (pathname === '/download' || pathname === '/' || pathname === '/health') {
+    res.writeHead(429, {
+      'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store',
+      'Retry-After': String(retrySec)
+    });
+    return res.end(msg);
+  }
+  const h = { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'Retry-After': String(retrySec) };
+  Object.assign(h, corsHeaders());
+  res.writeHead(429, h);
+  res.end(JSON.stringify({ error: msg }));
+}
+
+// Phan loai duong de ap gioi han. null = mien gioi han (webhook SePay).
+function rateGroupFor(method, pathname) {
+  if (pathname === '/sepay-webhook') return null;
+  if (method === 'OPTIONS') return 'options';
+  if (method === 'GET' && (pathname === '/' || pathname === '/health')) return 'health';
+  if (method === 'GET' && pathname === '/list') return 'list';
+  if ((method === 'GET' || method === 'POST') && pathname === '/download') return 'download';
+  if (method === 'POST' && pathname === '/purchase') return 'purchase';
+  if (method === 'GET' && pathname === '/my-purchases') return 'authread';
+  if (method === 'POST' && pathname === '/upload') return 'upload';
+  if (method === 'POST' && pathname.indexOf('/admin/') === 0) return 'admin';
+  return 'unknown';
+}
+
 function transport(u) { return u.protocol === 'http:' ? http : https; }
 
 function ghHeaders(raw) {
@@ -501,7 +616,25 @@ function fetchPart(name, cb) {
 // Liet ke file phia may chu bang GITHUB_TOKEN (trinh duyet khong phai goi
 // GitHub khong khoa, tranh gioi han 60 luot/gio theo IP lam mat danh sach).
 // Loi tung nguon chi thanh canh bao, cac nguon con lai van hien binh thuong.
+// Dem danh sach 5 giay + gop cac yeu cau cung luc thanh mot lan goi GitHub,
+// tranh spam /list khuech dai thanh nhieu lan goi API phia sau.
+let listCache = { at: 0, code: 0, obj: null };
+let listWaiters = null;
+function invalidateListCache() { listCache = { at: 0, code: 0, obj: null }; }
 function handleList(req, res) {
+  if (listCache.obj && Date.now() - listCache.at < 5000) {
+    return sendJson(res, listCache.code, listCache.obj, true);
+  }
+  if (listWaiters) { listWaiters.push(res); return; }
+  listWaiters = [res];
+  buildList((code, obj) => {
+    const waiters = listWaiters || [];
+    listWaiters = null;
+    if (code === 200) listCache = { at: Date.now(), code, obj };
+    waiters.forEach((r) => { if (!r.writableEnded) sendJson(r, code, obj, true); });
+  });
+}
+function buildList(cb) {
   const warnings = [];
   let repoFiles = [], releaseFiles = [], paidCfg = {}, splitCfg = {}, countsCfg = {};
   let repoOk = false, releaseOk = false, pending = 5;
@@ -532,12 +665,12 @@ function handleList(req, res) {
         });
       });
     if (!repoOk && !releaseOk && !files.length) {
-      return sendJson(res, 502, {
+      return cb(502, {
         error: 'Chưa tải được danh sách file từ GitHub. ' + (warnings[0] || 'Thử lại sau nha.'),
         warnings
-      }, true);
+      });
     }
-    sendJson(res, 200, { files, allAssets: merged, warnings }, true);
+    cb(200, { files, allAssets: merged, warnings });
   };
   ghApi('GET', '/repos/' + REPO + '/contents/files?ref=' + encodeURIComponent(BRANCH), null, (err, status, json) => {
     if (!err && status === 404) { repoOk = true; }
@@ -1915,6 +2048,50 @@ function handleSepayWebhook(req, res) {
 
 const server = http.createServer((req, res) => {
   const u = new URL(req.url, 'http://localhost');
+  // Chong spam/DDoS tang ung dung truoc moi xu ly (webhook SePay mien).
+  const rateGroup = rateGroupFor(req.method, u.pathname);
+  if (rateGroup) {
+    const ipHash = clientIpHash(req);
+    let retry = rateCheck('global', ipHash);
+    if (!retry) retry = rateCheck(rateGroup, ipHash);
+    if (retry) return send429(req, res, retry, u.pathname);
+    if (rateGroup === 'download') {
+      if (!acquireConcurrent('download', ipHash, MAX_CONCURRENT_DOWNLOAD_PER_IP,
+          concurrentDownloads, MAX_CONCURRENT_DOWNLOAD_TOTAL)) {
+        return send429(req, res, 10, u.pathname);
+      }
+      concurrentDownloads++;
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        concurrentDownloads = Math.max(0, concurrentDownloads - 1);
+        releaseConcurrent('download', ipHash);
+      };
+      res.once('finish', release);
+      res.once('close', release);
+    }
+    if (rateGroup === 'upload') {
+      if (!acquireConcurrent('upload', ipHash, MAX_CONCURRENT_UPLOAD_PER_IP,
+          concurrentUploads, MAX_CONCURRENT_UPLOAD_TOTAL)) {
+        return send429(req, res, 10, u.pathname);
+      }
+      concurrentUploads++;
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        concurrentUploads = Math.max(0, concurrentUploads - 1);
+        releaseConcurrent('upload', ipHash);
+      };
+      res.once('finish', release);
+      res.once('close', release);
+    }
+    if (rateGroup === 'admin' || rateGroup === 'upload') {
+      // File/gia vua thay doi thi danh sach dem 5 giay phai bo ngay.
+      res.once('finish', invalidateListCache);
+    }
+  }
   if (req.method === 'GET' && (u.pathname === '/' || u.pathname === '/health')) {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     return res.end('<!doctype html><html lang="vi"><meta charset="utf-8"><title>Giau link tai file</title>' +
@@ -1989,6 +2166,8 @@ const server = http.createServer((req, res) => {
 
 // File 1 GB tai len/tai xuong cham thi van phai cho, khong ngat giua chung.
 server.requestTimeout = 0;
-server.headersTimeout = 120000;
+server.headersTimeout = 30000;
+server.keepAliveTimeout = 5000;
+server.maxConnections = 1000;
 
 server.listen(PORT, () => console.log('railway-file-proxy nghe cong ' + PORT + ', kho ' + REPO));
