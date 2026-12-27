@@ -31,12 +31,16 @@ const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'buimanhtien201209@gmail.com').t
 const API_BASE = (process.env.GITHUB_API_URL || 'https://api.github.com').replace(/\/+$/, '');
 const RAW_BASE = (process.env.GITHUB_RAW_URL || 'https://raw.githubusercontent.com').replace(/\/+$/, '');
 const RELEASE_TAG = 'files';
+const ATTACHMENT_RELEASE_TAG = 'forum-attachments';
 const MAX_UPLOAD = 1024 * 1024 * 1024; // 1 GB moi phan / file don
+const MAX_ATTACHMENT = 100 * 1024 * 1024; // dinh kem dien dan: 100 MB/tệp
+const MAX_ATTACHMENT_IMAGE = 10 * 1024 * 1024; // anh dinh kem: 10 MB
 const MAX_TOTAL = 10 * 1024 * 1024 * 1024; // 10 GB tong file tach phan
 const MAX_PARTS = 20;
 
 let paidCache = { at: 0, cfg: null };
 let releaseCache = { at: 0, release: null };
+let attachmentReleaseCache = { at: 0, release: null };
 let splitCache = { at: 0, cfg: null };
 let countsCache = { at: 0, cfg: null };
 let countsQueue = Promise.resolve(); // xep hang ghi luot tai, tranh ghi de nhau
@@ -59,6 +63,8 @@ const RATE_RULES = {
   authread: { limit: 90,  windowMs: 60 * 1000 },      // my-purchases/kiem quyen
   admin:    { limit: 90,  windowMs: 10 * 60 * 1000 },
   upload:   { limit: 60,  windowMs: 10 * 60 * 1000 }, // dem luc bat dau, ke ca tung phan
+  forumUpload: { limit: 20, windowMs: 10 * 60 * 1000 },
+  forumDownload: { limit: 120, windowMs: 10 * 60 * 1000 },
   options:  { limit: 300, windowMs: 60 * 1000 },
   unknown:  { limit: 60,  windowMs: 60 * 1000 }       // quet duong la/sai phuong thuc
 };
@@ -152,6 +158,8 @@ function rateGroupFor(method, pathname) {
   if (method === 'POST' && pathname === '/purchase') return 'purchase';
   if (method === 'GET' && pathname === '/my-purchases') return 'authread';
   if (method === 'POST' && pathname === '/upload') return 'upload';
+  if (method === 'POST' && pathname === '/forum-attachment') return 'forumUpload';
+  if (method === 'GET' && pathname === '/forum-attachment') return 'forumDownload';
   if (method === 'POST' && pathname.indexOf('/admin/') === 0) return 'admin';
   return 'unknown';
 }
@@ -484,19 +492,20 @@ function validName(name) {
     name !== 'paid-files.json' && name !== 'download-counts.json' && name !== 'split-files.json';
 }
 
-// Lay release tag "files" (cache 60 giay), tao moi neu chua co va co token.
-function getRelease(create, cb) {
-  if (releaseCache.release && Date.now() - releaseCache.at < 60000) return cb(null, releaseCache.release);
-  ghApi('GET', '/repos/' + REPO + '/releases/tags/' + RELEASE_TAG, null, (err, status, json) => {
+// Lay release theo tag (cache 60 giay), tao moi neu chua co va co token.
+// File ban o tag "files", dinh kem dien dan o tag rieng de khong lan nhau.
+function getReleaseByTag(tag, releaseName, cache, setCache, create, cb) {
+  if (cache.release && Date.now() - cache.at < 60000) return cb(null, cache.release);
+  ghApi('GET', '/repos/' + REPO + '/releases/tags/' + encodeURIComponent(tag), null, (err, status, json) => {
     if (err) return cb(err);
-    if (status === 200 && json) { releaseCache = { at: Date.now(), release: json }; return cb(null, json); }
+    if (status === 200 && json) { setCache({ at: Date.now(), release: json }); return cb(null, json); }
     if (status === 404 && create) {
       return ghApi('POST', '/repos/' + REPO + '/releases',
-        { tag_name: RELEASE_TAG, name: 'File chia se', draft: false, prerelease: false },
+        { tag_name: tag, name: releaseName, draft: false, prerelease: false },
         (err2, status2, json2) => {
           if (err2) return cb(err2);
           if ((status2 === 200 || status2 === 201) && json2) {
-            releaseCache = { at: Date.now(), release: json2 };
+            setCache({ at: Date.now(), release: json2 });
             return cb(null, json2);
           }
           cb(new Error('tao release loi ' + status2));
@@ -505,6 +514,14 @@ function getRelease(create, cb) {
     if (status === 404) return cb(null, null);
     cb(new Error('doc release loi ' + status));
   });
+}
+function getRelease(create, cb) {
+  getReleaseByTag(RELEASE_TAG, 'File chia se', releaseCache,
+    (v) => { releaseCache = v; }, create, cb);
+}
+function getAttachmentRelease(create, cb) {
+  getReleaseByTag(ATTACHMENT_RELEASE_TAG, 'Dinh kem dien dan', attachmentReleaseCache,
+    (v) => { attachmentReleaseCache = v; }, create, cb);
 }
 
 function listAssets(release, cb) {
@@ -810,6 +827,219 @@ function verifyAdmin(req, cb) {
       }
       if (!isAdmin) return cb({ code: 403, msg: 'Chỉ tài khoản admin mới làm được việc này nha.' });
       cb(null);
+    });
+  });
+}
+
+// ===== Dinh kem dien dan qua Giaulink (toi da 100 MB/tệp) =====
+// Luu o release rieng "forum-attachments", tach khoi file ban tag "files".
+// Dang nhap moi tai len; tai khoan moi duoi 1 gio va tai khoan dang bi cam
+// chat bi chan (OWNER/admin duoc mien). Chi nhan loai tep an toan.
+const ATTACHMENT_TYPES = {
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif',
+  webp: 'image/webp', avif: 'image/avif',
+  pdf: 'application/pdf', txt: 'text/plain', md: 'text/markdown', csv: 'text/csv',
+  zip: 'application/zip', rar: 'application/vnd.rar', '7z': 'application/x-7z-compressed',
+  doc: 'application/msword',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xls: 'application/vnd.ms-excel',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  ppt: 'application/vnd.ms-powerpoint',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  mp3: 'audio/mpeg', ogg: 'audio/ogg', wav: 'audio/wav',
+  mp4: 'video/mp4', webm: 'video/webm', json: 'application/json'
+};
+const ATTACHMENT_IMAGE_EXTS = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif'];
+let attachmentAssetCache = { at: 0, map: null };
+
+function attachmentExt(name) {
+  const m = /\.([A-Za-z0-9]{1,10})$/.exec(String(name || ''));
+  return m ? m[1].toLowerCase() : '';
+}
+function checkForumMute(userId, cb) {
+  if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) return cb(null, false);
+  apiJson('GET',
+    SUPABASE_URL + '/rest/v1/forum_mutes?select=muted_until&user_id=eq.' +
+      encodeURIComponent(userId),
+    supabaseServiceHeaders(), null, (err, status, json) => {
+      // Bang cam chat chua co (SQL chan spam chua chay) thi bo qua buoc nay.
+      if (err || status === 404 || status === 400) return cb(null, false);
+      if (status < 200 || status >= 300 || !Array.isArray(json)) return cb(null, false);
+      if (!json.length) return cb(null, false);
+      const until = json[0].muted_until;
+      cb(null, !until || new Date(until).getTime() > Date.now());
+    });
+}
+function handleForumAttachmentUpload(req, res, originalName) {
+  const fail = (code, msg) => {
+    /* Xa het du lieu dang gui roi moi tra loi, tranh dut ket noi giua
+       chung lam trinh duyet khong doc duoc thong bao loi. */
+    let responded = false;
+    const respond = () => {
+      if (responded || res.writableEnded) return;
+      responded = true;
+      sendJson(res, code, { error: msg }, true);
+    };
+    req.on('data', () => {});
+    req.once('end', respond);
+    req.once('error', respond);
+    setTimeout(respond, 2000).unref();
+    req.resume();
+  };
+  if (!validName(originalName)) return fail(400, 'Tên tệp không hợp lệ.');
+  const ext = attachmentExt(originalName);
+  const mime = ATTACHMENT_TYPES[ext];
+  if (!mime) {
+    return fail(415, 'Loại tệp này không được đính kèm. Chỉ nhận ảnh, PDF, văn bản, nén zip/rar/7z, Office, nhạc/video phổ biến; chặn file thực thi và script.');
+  }
+  const len = Number(req.headers['content-length'] || 0);
+  if (!len) return fail(400, 'Thiếu dung lượng tệp, chọn lại tệp rồi thử nha.');
+  const isImage = ATTACHMENT_IMAGE_EXTS.includes(ext);
+  if (isImage && len > MAX_ATTACHMENT_IMAGE) {
+    return fail(413, 'Ảnh nặng quá, tối đa 10 MB một ảnh thôi nha.');
+  }
+  if (len > MAX_ATTACHMENT) {
+    return fail(413, 'Tệp nặng quá, tối đa 100 MB một tệp thôi nha.');
+  }
+  const sentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+  if (sentType && sentType !== 'application/octet-stream' &&
+      sentType !== mime && !(ext === 'jpg' && sentType === 'image/jpg') &&
+      !(ext === 'zip' && sentType === 'application/x-zip-compressed') &&
+      !(ext === 'rar' && sentType === 'application/x-rar-compressed')) {
+    return fail(415, 'Loại tệp không khớp phần mở rộng, chọn lại tệp gốc nha.');
+  }
+
+  verifyUser(req, (authErr, user) => {
+    if (authErr) return fail(authErr.code, authErr.msg);
+    checkAdminUser(user, (adminErr, isAdmin) => {
+      const proceed = () => {
+        if (!TOKEN) {
+          return fail(500, 'Máy chủ chưa cấu hình GITHUB_TOKEN trên Railway nên chưa tải đính kèm lên được.');
+        }
+        getAttachmentRelease(true, (err, release) => {
+          if (err || !release || !release.upload_url) {
+            return fail(502, 'Không chuẩn bị được chỗ chứa đính kèm, thử lại sau nha.');
+          }
+          const stored = 'forum-' + String(user.id).slice(0, 8) + '-' +
+            Date.now().toString(36) + '-' + crypto.randomBytes(8).toString('hex') +
+            '.' + ext;
+          streamAttachmentToGitHub(req, res, stored, originalName, len, mime, release);
+        });
+      };
+      if (!adminErr && isAdmin) return proceed();
+      const created = user.created_at ? new Date(user.created_at).getTime() : 0;
+      if (!created || Date.now() - created < 60 * 60 * 1000) {
+        return fail(403, 'Tài khoản mới dưới 1 giờ chưa được đính kèm tệp. Chờ đủ 1 giờ rồi thử lại nha.');
+      }
+      checkForumMute(user.id, (muteErr, muted) => {
+        if (muted) return fail(403, 'Bạn đang bị cấm chat/đăng bài nên chưa đính kèm tệp được.');
+        proceed();
+      });
+    });
+  });
+}
+function streamAttachmentToGitHub(req, res, stored, originalName, len, mime, release) {
+  const uploadBase = String(release.upload_url).replace(/\{\?name,label\}$/, '');
+  let u;
+  try { u = new URL(uploadBase + '?name=' + encodeURIComponent(stored)); }
+  catch (e) { req.resume(); return sendJson(res, 502, { error: 'Địa chỉ tải đính kèm không hợp lệ, thử lại sau nha.' }, true); }
+  const headers = ghHeaders(false);
+  headers['Content-Type'] = mime;
+  headers['Content-Length'] = len;
+  const up = transport(u).request(u, { method: 'POST', headers }, (upRes) => {
+    let text = '';
+    upRes.setEncoding('utf8');
+    upRes.on('data', (c) => { text += c; if (text.length > 1024 * 1024) upRes.destroy(); });
+    upRes.on('end', () => {
+      if (upRes.statusCode !== 201) {
+        let detail = '';
+        try { const j = JSON.parse(text); if (j && j.message) detail = ' GitHub báo: ' + j.message; } catch (e) { /* bo qua */ }
+        return sendJson(res, 502, { error: 'Không tải được đính kèm lên (lỗi ' + upRes.statusCode + ').' + detail }, true);
+      }
+      attachmentReleaseCache = { at: 0, release: null };
+      attachmentAssetCache = { at: 0, map: null };
+      sendJson(res, 200, {
+        ok: true,
+        name: originalName,
+        stored_name: stored,
+        size: len,
+        mime,
+        is_image: ATTACHMENT_IMAGE_EXTS.includes(attachmentExt(stored)),
+        url: '/forum-attachment?name=' + encodeURIComponent(stored) +
+          '&download=' + encodeURIComponent(originalName)
+      }, true);
+    });
+  });
+  let sent = 0, aborted = false;
+  req.on('data', (chunk) => {
+    sent += chunk.length;
+    if (sent > MAX_ATTACHMENT && !aborted) {
+      aborted = true;
+      up.destroy(new Error('qua 100 MB'));
+      req.destroy();
+      sendJson(res, 413, { error: 'Tệp nặng quá, tối đa 100 MB một tệp thôi nha.' }, true);
+    }
+  });
+  req.on('error', () => { if (!aborted) up.destroy(new Error('trinh duyet ngat')); });
+  up.on('error', () => {
+    if (aborted || res.headersSent) return;
+    sendJson(res, 502, { error: 'Mất kết nối khi đang tải đính kèm lên, thử lại nha.' }, true);
+  });
+  req.pipe(up);
+}
+function loadAttachmentAssets(cb) {
+  if (attachmentAssetCache.map && Date.now() - attachmentAssetCache.at < 60000) {
+    return cb(null, attachmentAssetCache.map);
+  }
+  getAttachmentRelease(false, (err, release) => {
+    if (err) return cb(err);
+    if (!release) return cb(null, {});
+    listAssets(release, (err2, assets) => {
+      if (err2) return cb(err2);
+      const map = {};
+      assets.forEach((a) => { map[a.name] = a; });
+      attachmentAssetCache = { at: Date.now(), map };
+      cb(null, map);
+    });
+  });
+}
+function handleForumAttachmentDownload(req, res, stored, downloadName, inline) {
+  if (!/^forum-[A-Za-z0-9-]+\.[A-Za-z0-9]{1,10}$/.test(String(stored || ''))) {
+    return sendText(res, 400, 'Tên đính kèm không hợp lệ.');
+  }
+  const ext = attachmentExt(stored);
+  const mime = ATTACHMENT_TYPES[ext];
+  if (!mime) return sendText(res, 415, 'Loại đính kèm không được hỗ trợ.');
+  const safeName = validName(downloadName) ? downloadName : stored;
+  loadAttachmentAssets((err, map) => {
+    if (err) return sendText(res, 502, 'Không lấy được đính kèm, thử lại sau nha.');
+    const asset = map[stored];
+    if (!asset) return sendText(res, 404, 'Không tìm thấy đính kèm.');
+    const h = ghHeaders(false);
+    h['Accept'] = 'application/octet-stream';
+    fetchFollow(asset.url, h, 5, (err2, up) => {
+      if (err2) return sendText(res, 502, 'Không lấy được đính kèm, thử lại sau nha.');
+      if (up.statusCode !== 200) {
+        up.resume();
+        return sendText(res, 502, 'Không lấy được đính kèm (mã ' + up.statusCode + '), thử lại sau nha.');
+      }
+      const canInline = inline && (
+        ATTACHMENT_IMAGE_EXTS.includes(ext) ||
+        ['pdf', 'txt', 'md', 'mp3', 'ogg', 'wav', 'mp4', 'webm'].includes(ext)
+      );
+      const headers = {
+        'Content-Type': mime,
+        'Content-Disposition': (canInline ? 'inline' : 'attachment') +
+          "; filename*=UTF-8''" + encodeURIComponent(safeName),
+        'Cache-Control': 'public, max-age=604800, immutable',
+        'X-Content-Type-Options': 'nosniff',
+        'Access-Control-Allow-Origin': '*'
+      };
+      if (up.headers['content-length']) headers['Content-Length'] = up.headers['content-length'];
+      else if (asset.size) headers['Content-Length'] = asset.size;
+      res.writeHead(200, headers);
+      up.pipe(res);
+      up.on('error', () => res.destroy());
     });
   });
 }
@@ -2055,7 +2285,7 @@ const server = http.createServer((req, res) => {
     let retry = rateCheck('global', ipHash);
     if (!retry) retry = rateCheck(rateGroup, ipHash);
     if (retry) return send429(req, res, retry, u.pathname);
-    if (rateGroup === 'download') {
+    if (rateGroup === 'download' || rateGroup === 'forumDownload') {
       if (!acquireConcurrent('download', ipHash, MAX_CONCURRENT_DOWNLOAD_PER_IP,
           concurrentDownloads, MAX_CONCURRENT_DOWNLOAD_TOTAL)) {
         return send429(req, res, 10, u.pathname);
@@ -2071,7 +2301,7 @@ const server = http.createServer((req, res) => {
       res.once('finish', release);
       res.once('close', release);
     }
-    if (rateGroup === 'upload') {
+    if (rateGroup === 'upload' || rateGroup === 'forumUpload') {
       if (!acquireConcurrent('upload', ipHash, MAX_CONCURRENT_UPLOAD_PER_IP,
           concurrentUploads, MAX_CONCURRENT_UPLOAD_TOTAL)) {
         return send429(req, res, 10, u.pathname);
@@ -2136,12 +2366,21 @@ const server = http.createServer((req, res) => {
   if (u.pathname === '/admin/backup' && req.method === 'POST') {
     return handleAdminBackup(req, res);
   }
-  if (u.pathname === '/upload' && req.method === 'OPTIONS') {
+  if ((u.pathname === '/upload' || u.pathname === '/forum-attachment') && req.method === 'OPTIONS') {
     res.writeHead(204, corsHeaders());
     return res.end();
   }
   if (u.pathname === '/upload' && req.method === 'POST') {
     return handleUpload(req, res, u.searchParams.get('name') || '');
+  }
+  if (u.pathname === '/forum-attachment' && req.method === 'POST') {
+    return handleForumAttachmentUpload(req, res, u.searchParams.get('name') || '');
+  }
+  if (u.pathname === '/forum-attachment' && req.method === 'GET') {
+    return handleForumAttachmentDownload(req, res,
+      u.searchParams.get('name') || '',
+      u.searchParams.get('download') || '',
+      u.searchParams.get('inline') === '1');
   }
   if (u.pathname === '/download' && req.method === 'GET') {
     return handleDownload(req, res, u.searchParams.get('name') || '', '');
