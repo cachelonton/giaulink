@@ -35,6 +35,7 @@ const ATTACHMENT_RELEASE_TAG = 'forum-attachments';
 const MAX_UPLOAD = 1024 * 1024 * 1024; // 1 GB moi phan / file don
 const MAX_ATTACHMENT = 100 * 1024 * 1024; // dinh kem dien dan: 100 MB/tệp
 const MAX_ATTACHMENT_IMAGE = 10 * 1024 * 1024; // anh dinh kem: 10 MB
+const MAX_AVATAR = 5 * 1024 * 1024; // avatar: 5 MB
 const MAX_TOTAL = 10 * 1024 * 1024 * 1024; // 10 GB tong file tach phan
 const MAX_PARTS = 20;
 
@@ -64,6 +65,7 @@ const RATE_RULES = {
   admin:    { limit: 90,  windowMs: 10 * 60 * 1000 },
   upload:   { limit: 60,  windowMs: 10 * 60 * 1000 }, // dem luc bat dau, ke ca tung phan
   forumUpload: { limit: 20, windowMs: 10 * 60 * 1000 },
+  avatarUpload: { limit: 20, windowMs: 10 * 60 * 1000 },
   forumDownload: { limit: 120, windowMs: 10 * 60 * 1000 },
   options:  { limit: 300, windowMs: 60 * 1000 },
   unknown:  { limit: 60,  windowMs: 60 * 1000 }       // quet duong la/sai phuong thuc
@@ -159,6 +161,7 @@ function rateGroupFor(method, pathname) {
   if (method === 'GET' && pathname === '/my-purchases') return 'authread';
   if (method === 'POST' && pathname === '/upload') return 'upload';
   if (method === 'POST' && pathname === '/forum-attachment') return 'forumUpload';
+  if (method === 'POST' && pathname === '/avatar') return 'avatarUpload';
   if (method === 'GET' && pathname === '/forum-attachment') return 'forumDownload';
   if (method === 'POST' && pathname.indexOf('/admin/') === 0) return 'admin';
   return 'unknown';
@@ -987,6 +990,138 @@ function streamAttachmentToGitHub(req, res, stored, originalName, len, mime, rel
   });
   req.pipe(up);
 }
+
+// ===== Avatar tai khoan (toi da 5 MB, chi anh that) =====
+// Doc vao bo nho toi da 5 MB de kiem chu ky anh truoc khi luu, tranh
+// doi ten file khac thanh .png. Luu cung release forum-attachments,
+// ten rieng avatar-... va doc qua /forum-attachment?inline=1.
+function sniffAvatarImage(buf) {
+  if (!buf || buf.length < 12) return null;
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 &&
+      buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a) {
+    return { ext: 'png', mime: 'image/png' };
+  }
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return { ext: 'jpg', mime: 'image/jpeg' };
+  }
+  const head = buf.slice(0, 12).toString('ascii');
+  if (head.indexOf('GIF87a') === 0 || head.indexOf('GIF89a') === 0) {
+    return { ext: 'gif', mime: 'image/gif' };
+  }
+  if (head.slice(0, 4) === 'RIFF' && head.slice(8, 12) === 'WEBP') {
+    return { ext: 'webp', mime: 'image/webp' };
+  }
+  const brand = buf.slice(4, 12).toString('ascii');
+  if (brand.indexOf('ftyp') === 0 &&
+      (brand.indexOf('avif') > -1 || brand.indexOf('avis') > -1)) {
+    return { ext: 'avif', mime: 'image/avif' };
+  }
+  return null;
+}
+function handleAvatarUpload(req, res, originalName) {
+  const fail = (code, msg) => {
+    let responded = false;
+    const respond = () => {
+      if (responded || res.writableEnded) return;
+      responded = true;
+      sendJson(res, code, { error: msg }, true);
+    };
+    req.on('data', () => {});
+    req.once('end', respond);
+    req.once('error', respond);
+    setTimeout(respond, 2000).unref();
+    req.resume();
+  };
+  if (!validName(originalName)) return fail(400, 'Tên ảnh không hợp lệ.');
+  const declaredExt = attachmentExt(originalName);
+  if (!ATTACHMENT_IMAGE_EXTS.includes(declaredExt)) {
+    return fail(415, 'Avatar chỉ nhận ảnh PNG, JPG, GIF, WebP hoặc AVIF nha.');
+  }
+  const len = Number(req.headers['content-length'] || 0);
+  if (!len) return fail(400, 'Thiếu dung lượng ảnh, chọn lại ảnh rồi thử nha.');
+  if (len > MAX_AVATAR) return fail(413, 'Ảnh avatar nặng quá, tối đa 5 MB thôi nha.');
+  const sentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+  if (sentType && sentType !== 'application/octet-stream' &&
+      !Object.values(ATTACHMENT_TYPES).includes(sentType)) {
+    return fail(415, 'Loại ảnh chưa hợp lệ, chọn lại ảnh gốc nha.');
+  }
+
+  verifyUser(req, (authErr, user) => {
+    if (authErr) return fail(authErr.code, authErr.msg);
+    if (!TOKEN) {
+      return fail(500, 'Máy chủ chưa cấu hình khóa lưu trữ nên chưa tải avatar lên được.');
+    }
+    const chunks = [];
+    let total = 0;
+    let tooBig = false;
+    req.on('data', (chunk) => {
+      total += chunk.length;
+      if (total > MAX_AVATAR) {
+        tooBig = true;
+        chunks.length = 0;
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('error', () => sendJson(res, 502, { error: 'Mất kết nối khi đang tải avatar, thử lại nha.' }, true));
+    req.on('end', () => {
+      if (tooBig) {
+        return sendJson(res, 413, { error: 'Ảnh avatar nặng quá, tối đa 5 MB thôi nha.' }, true);
+      }
+      const buf = Buffer.concat(chunks);
+      const sniffed = sniffAvatarImage(buf);
+      if (!sniffed) {
+        return sendJson(res, 415, { error: 'Tệp này không phải ảnh thật. Chọn ảnh PNG, JPG, GIF, WebP hoặc AVIF nha.' }, true);
+      }
+      getAttachmentRelease(true, (err, release) => {
+        if (err || !release || !release.upload_url) {
+          return sendJson(res, 502, { error: 'Không chuẩn bị được chỗ chứa avatar, thử lại sau nha.' }, true);
+        }
+        const stored = 'avatar-' + String(user.id).slice(0, 8) + '-' +
+          Date.now().toString(36) + '-' + crypto.randomBytes(8).toString('hex') +
+          '.' + sniffed.ext;
+        const uploadBase = String(release.upload_url).replace(/\{\?name,label\}$/, '');
+        let u;
+        try { u = new URL(uploadBase + '?name=' + encodeURIComponent(stored)); }
+        catch (e) {
+          return sendJson(res, 502, { error: 'Địa chỉ tải avatar không hợp lệ, thử lại sau nha.' }, true);
+        }
+        const headers = ghHeaders(false);
+        headers['Content-Type'] = sniffed.mime;
+        headers['Content-Length'] = buf.length;
+        const up = transport(u).request(u, { method: 'POST', headers }, (upRes) => {
+          let text = '';
+          upRes.setEncoding('utf8');
+          upRes.on('data', (c) => { text += c; if (text.length > 1024 * 1024) upRes.destroy(); });
+          upRes.on('end', () => {
+            if (upRes.statusCode !== 201) {
+              return sendJson(res, 502, { error: 'Không tải được avatar lên (lỗi ' + upRes.statusCode + ').' }, true);
+            }
+            attachmentReleaseCache = { at: 0, release: null };
+            attachmentAssetCache = { at: 0, map: null };
+            sendJson(res, 200, {
+              ok: true,
+              name: originalName,
+              stored_name: stored,
+              size: buf.length,
+              mime: sniffed.mime,
+              is_image: true,
+              url: '/forum-attachment?name=' + encodeURIComponent(stored) +
+                '&download=' + encodeURIComponent(originalName) + '&inline=1'
+            }, true);
+          });
+        });
+        up.on('error', () => {
+          if (!res.headersSent) {
+            sendJson(res, 502, { error: 'Mất kết nối khi đang tải avatar lên, thử lại nha.' }, true);
+          }
+        });
+        up.end(buf);
+      });
+    });
+  });
+}
+
 function loadAttachmentAssets(cb) {
   if (attachmentAssetCache.map && Date.now() - attachmentAssetCache.at < 60000) {
     return cb(null, attachmentAssetCache.map);
@@ -1004,7 +1139,7 @@ function loadAttachmentAssets(cb) {
   });
 }
 function handleForumAttachmentDownload(req, res, stored, downloadName, inline) {
-  if (!/^forum-[A-Za-z0-9-]+\.[A-Za-z0-9]{1,10}$/.test(String(stored || ''))) {
+  if (!/^(forum|avatar)-[A-Za-z0-9-]+\.[A-Za-z0-9]{1,10}$/.test(String(stored || ''))) {
     return sendText(res, 400, 'Tên đính kèm không hợp lệ.');
   }
   const ext = attachmentExt(stored);
@@ -2366,7 +2501,7 @@ const server = http.createServer((req, res) => {
   if (u.pathname === '/admin/backup' && req.method === 'POST') {
     return handleAdminBackup(req, res);
   }
-  if ((u.pathname === '/upload' || u.pathname === '/forum-attachment') && req.method === 'OPTIONS') {
+  if ((u.pathname === '/upload' || u.pathname === '/forum-attachment' || u.pathname === '/avatar') && req.method === 'OPTIONS') {
     res.writeHead(204, corsHeaders());
     return res.end();
   }
@@ -2375,6 +2510,9 @@ const server = http.createServer((req, res) => {
   }
   if (u.pathname === '/forum-attachment' && req.method === 'POST') {
     return handleForumAttachmentUpload(req, res, u.searchParams.get('name') || '');
+  }
+  if (u.pathname === '/avatar' && req.method === 'POST') {
+    return handleAvatarUpload(req, res, u.searchParams.get('name') || '');
   }
   if (u.pathname === '/forum-attachment' && req.method === 'GET') {
     return handleForumAttachmentDownload(req, res,
